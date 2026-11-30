@@ -87,7 +87,7 @@ class DailyBillingPushTest extends TestCase {
 	public function set_up(): void {
 		parent::set_up();
 
-		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, self::API_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::set( self::API_KEY );
 		\update_option( Connect::PARTNER_ID_OPTION_NAME, self::PARTNER_ID );
 
 		$this->requests = [];
@@ -112,7 +112,7 @@ class DailyBillingPushTest extends TestCase {
 	 * 清理（每個測試後執行）
 	 */
 	public function tear_down(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		\delete_option( Connect::PARTNER_ID_OPTION_NAME );
 		\delete_option( DailyBillingCron::BOUND_DEALER_ID_OPTION );
 		\delete_option( DailyBillingCron::BOOTSTRAP_VERSION_OPTION );
@@ -548,7 +548,7 @@ class DailyBillingPushTest extends TestCase {
 	 * @group error
 	 */
 	public function test_aborts_when_api_key_missing(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		$this->mock_http( [ $this->make_website() ] );
 
 		$result = DailyBillingCron::run();
@@ -1168,7 +1168,7 @@ class DailyBillingPushTest extends TestCase {
 	 * @group error
 	 */
 	public function test_alert_log_omits_amount_before_fetch(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 
 		DailyBillingCron::run( [ 'billing_date' => '2026-08-19' ] );
 
@@ -1470,7 +1470,7 @@ class DailyBillingPushTest extends TestCase {
 	 * @group error
 	 */
 	public function test_fetch_websites_returns_null_without_api_key(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		$this->mock_http( [ $this->make_website() ] );
 
 		$this->assertNull( FetchPowerCloud::fetch_websites() );
@@ -2212,7 +2212,7 @@ class DailyBillingPushTest extends TestCase {
 
 		switch ( $scenario ) {
 			case 'no_api_key':
-				\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+				\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 				break;
 			case 'no_dealer_id':
 				$site         = $this->make_website();

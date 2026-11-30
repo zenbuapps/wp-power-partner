@@ -18,6 +18,7 @@ final class Main
 {
 	use \J7\WpUtils\Traits\SingletonTrait;
 
+	/** @deprecated 舊版儲存位置，只剩讀取時搬遷用；新程式請用 PowerCloudApiKey */
 	const POWERCLOUD_API_KEY_TRANSIENT_KEY = 'power_partner_powercloud_api_key';
 
 	/**
@@ -943,7 +944,7 @@ final class Main
 
 	/**
 	 * Post powercloud API key callback
-	 * Save PowerCloud API Key to transient (save to MySQL wp_options table)
+	 * Save PowerCloud API Key to option（見 PowerCloudApiKey）
 	 *
 	 * @param \WP_REST_Request $request Request object.
 	 * @return \WP_REST_Response
@@ -975,8 +976,8 @@ final class Main
 			);
 		}
 
-		// Use transient to save (save to MySQL wp_options table)
-		\set_transient(Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, $api_key);
+		// 存正式 option（不 autoload）：transient 會被清快取／搬站刪掉，導致每日計費推送無聲中止
+		PowerCloudApiKey::set($api_key);
 
 
 		return new \WP_REST_Response(
@@ -990,14 +991,14 @@ final class Main
 
 	/**
 	 * Delete powercloud API key callback
-	 * 清除全域 PowerCloud API Key transient
+	 * 清除 PowerCloud API Key（option 與舊版 transient）
 	 *
 	 * @param \WP_REST_Request $request Request object.
 	 * @return \WP_REST_Response
 	 */
 	public function delete_powercloud_api_key_callback($request): \WP_REST_Response
 	{
-		\delete_transient(Main::POWERCLOUD_API_KEY_TRANSIENT_KEY);
+		PowerCloudApiKey::delete((string) \get_current_user_id());
 
 		return new \WP_REST_Response(
 			[

@@ -800,18 +800,6 @@ abstract class FetchPowerCloud
 	 */
 	public static function get_powercloud_api_key(string $user_id): ?string
 	{
-		/** @var string|false $legacy 就版本的 key */
-		$legacy = \get_transient(Main::POWERCLOUD_API_KEY_TRANSIENT_KEY . '_' . $user_id);
-		$key = \get_transient(Main::POWERCLOUD_API_KEY_TRANSIENT_KEY);
-
-		Plugin::logger('powercloud_api_key', 'debug', [
-			'legacy' => self::mask_api_key($legacy),
-			'key' => self::mask_api_key($key),
-		]);
-
-		if ($key) {
-			return (string) $key;
-		}
-		return is_string($legacy) ? $legacy : null;
+		return PowerCloudApiKey::get($user_id);
 	}
 }

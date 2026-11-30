@@ -61,7 +61,7 @@ class SiteSyncEndToEndTest extends TestCase {
 	 */
 	public function set_up(): void {
 		parent::set_up();
-		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, 'test-api-key-e2e' );
+		\J7\PowerPartner\Api\PowerCloudApiKey::set( 'test-api-key-e2e' );
 		\update_option( Connect::PARTNER_ID_OPTION_NAME, 'test-partner-e2e' );
 
 		$unique                       = uniqid();
@@ -76,7 +76,7 @@ class SiteSyncEndToEndTest extends TestCase {
 	 * 清理（每個測試後執行）
 	 */
 	public function tear_down(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		\delete_option( Connect::PARTNER_ID_OPTION_NAME );
 
 		if ( $this->http_mock ) {

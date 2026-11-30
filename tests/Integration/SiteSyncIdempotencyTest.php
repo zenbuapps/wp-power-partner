@@ -48,7 +48,7 @@ class SiteSyncIdempotencyTest extends TestCase {
 
 	public function set_up(): void {
 		parent::set_up();
-		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, 'test-api-key-123' );
+		\J7\PowerPartner\Api\PowerCloudApiKey::set( 'test-api-key-123' );
 		\update_option( Connect::PARTNER_ID_OPTION_NAME, 'test-partner-001' );
 		$this->request_count = 0;
 		$this->last_request  = null;

@@ -71,7 +71,7 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 			]
 		);
 
-		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, self::API_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::set( self::API_KEY );
 
 		$this->websites = [
 			$this->website( self::SITE_OWN, 'CUSTOMER@test.com' ),
@@ -95,7 +95,7 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 		\wp_set_current_user( 0 );
 		$GLOBALS['current_screen'] = null; // phpcs:ignore
 		$GLOBALS['wp_scripts']     = null; // phpcs:ignore
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		parent::tear_down();
 	}
 
@@ -278,7 +278,7 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 	}
 
 	public function test_本站沒有key時前台不顯示新架構(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		\wp_set_current_user( $this->customer_id );
 
 		Bootstrap::instance()->frontend_enqueue_script();
@@ -411,7 +411,7 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 	}
 
 	public function test_本站沒有key回409且不呼叫API(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		\wp_set_current_user( $this->customer_id );
 
 		$response = $this->get_sites();
