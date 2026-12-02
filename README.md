@@ -238,6 +238,7 @@ Renders a React app (App2) showing the current logged-in customer's provisioned 
 | `power_partner_settings` | `{power_partner_disable_site_after_n_days, emails[]}` |
 | `power_partner_partner_id` | cloud.luke.cafe partner ID |
 | `power_partner_account_info` | Encrypted account data |
+| `power_partner_powercloud_api_key` | PowerCloud API key (`autoload=no`, via `Api\PowerCloudApiKey`) |
 
 ## WordPress Transients
 
@@ -246,7 +247,8 @@ Renders a React app (App2) showing the current logged-in customer's provisioned 
 | `power_partner_allowed_template_options` | 7 days | WPCD template list |
 | `power_partner_allowed_template_options_powercloud` | 7 days | PowerCloud template list |
 | `power_partner_open_site_plan_options_powercloud` | 7 days | PowerCloud plan list |
-| `power_partner_powercloud_api_key_{user_id}` | 30 days | PowerCloud API key per user |
+| `power_partner_powercloud_api_key` | none | PowerCloud API key mirror kept for plugin downgrades (source of truth is the option) |
+| `power_partner_powercloud_api_key_{user_id}` | none | Legacy per-user PowerCloud API key (read only for migration) |
 
 ---
 
