@@ -94,9 +94,11 @@ power-partner/
 | `wpcd` | `Api\Fetch` | `https://cloud.luke.cafe` | HTTP Basic Auth，一律經 `Domains\Cloud\Services\CloudClient`：經銷商專屬應用程式密碼（dealer）優先、共用帳號（legacy）fallback，見下節 |
 
 PowerCloud API key 儲存方式:
-- 全域: transient `power_partner_powercloud_api_key`（無 TTL）
-- Per-user 舊版: transient `power_partner_powercloud_api_key_{user_id}`（無 TTL）
-- `FetchPowerCloud::get_powercloud_api_key()` 優先使用全域 key，fallback 到 per-user key
+- 正本: option `power_partner_powercloud_api_key`（`autoload=no`），一律經 `Api\PowerCloudApiKey` 讀寫（issue #36：transient 會被清快取／搬站刪掉，每日計費推送因此在 `no_api_key` 無聲中止兩個多月）
+- 降版鏡像: transient `power_partner_powercloud_api_key`（無 TTL）。`set()` 同時寫入，讓外掛降回舊版仍讀得到；被清掉時 `get()` 從 option 補回；與 option 不同時（只有降版期間舊版重新認證才會發生）以 transient 為準並同步回 option
+- Per-user 舊版: transient `power_partner_powercloud_api_key_{user_id}`（無 TTL）。option 與全域 transient 都沒有時，`get($user_id)` 才搬進 option；`delete()` 會清掉所有管理員的
+- `FetchPowerCloud::get_powercloud_api_key()` 只是轉呼叫 `PowerCloudApiKey::get()`；`Main::POWERCLOUD_API_KEY_TRANSIENT_KEY` 已 `@deprecated`，新程式不可直接 `get_transient` / `set_transient` 它
+- key 已遺失（transient 被清、也沒有 option）的站沒有東西可搬，經銷商要到後台「新架構權限」tab 重新認證一次
 - ⛔ 只有 wp-admin 的管理員拿得到，前台一律走 `/power-partner/powercloud/sites`（常見陷阱 40）
 
 ## CloudServer 連線（`Domains\Cloud`，v3.6.0）
@@ -125,6 +127,7 @@ PowerCloud API key 儲存方式:
 |---|---|---|
 | `power_partner_settings` | array | `{power_partner_disable_site_after_n_days: int, emails: Email[]}` |
 | `power_partner_partner_id` | string | cloud.luke.cafe 的 Partner ID |
+| `power_partner_powercloud_api_key` | string | PowerCloud API key 正本，`autoload=no`（issue #36）。經 `Api\PowerCloudApiKey` 讀寫；同名 transient 是給降版用的鏡像，見「雙主機後端」 |
 | `power_partner_account_info` | string | **舊格式**：v3.5.x 以前前端以 CryptoJS + 公開 passphrase（`Plugin::$kebab`）加密存放的經銷商 cloud.luke.cafe 帳密，任何人都解得開。新版程式不再產生；`CredentialStore::get_legacy_account()` 在新格式不存在時退而解密它（自行實作 EVP_BytesToKey，不依賴 Powerhouse vendor）；換成新格式（`save_legacy_account()`）或登出時刪除。`POST /partner-id` 仍接受 `encrypted_account_info` 並寫入此 option，純為舊版 AdminApp 相容 |
 | `power_partner_cloud_dealer_credentials` | string | 經銷商專屬應用程式密碼（`user_login` / `app_password` / `uuid` / `partner_id`）。sodium secretbox 密文，金鑰由 `wp_salt('auth')` + `wp_salt('secure_auth')` 衍生並**綁定 host**，`autoload=no`。salts 重產解不開、或 host 不符（模板站被 clone）一律視為「未連線」+ log，不 fatal。⛔ 不可 localize、不可進任何 REST 回應 |
 | `power_partner_cloud_legacy_account` | string | 經銷商登入帳密 `{email, password}`，加密方式同上。**只在換不到專屬密碼時存在**（CloudServer 尚無 `v3/connect`、不符資格、遷移尚未完成），供 legacy 模式的 `POST identity`、`logs/{id}/detail` 與自動遷移使用；換到專屬密碼後刪除 |
@@ -146,8 +149,8 @@ PowerCloud API key 儲存方式:
 | `power_partner_allowed_template_options` | 成功：無 TTL；失敗：5 分鐘 | WPCD 模板列表 `{id: title}`（由 `POST /partner-id`、登入、「清除快取」維護）。抓取失敗時寫**空陣列**的負面快取（`Fetch::ALLOWED_TEMPLATE_OPTIONS_FAILURE_TTL`），見常見陷阱 33 |
 | `power_partner_allowed_template_options_powercloud` | 7 天 | PowerCloud 模板列表 `{id: domain}` |
 | `power_partner_open_site_plan_options_powercloud` | 7 天 | PowerCloud 方案列表 `{id: name-price}` |
-| `power_partner_powercloud_api_key` | 永久 | 全域 PowerCloud API key |
-| `power_partner_powercloud_api_key_{user_id}` | 永久 | Per-user PowerCloud API key（舊版） |
+| `power_partner_powercloud_api_key` | 永久 | PowerCloud API key 的降版鏡像（正本是同名 option，issue #36） |
+| `power_partner_powercloud_api_key_{user_id}` | 永久 | Per-user PowerCloud API key（舊版，只供搬遷讀取） |
 
 ## Post Meta
 
@@ -390,5 +393,5 @@ string $key, $enabled, $subject, $body, $action_name, $days, $operator; bool $un
 
 39. **⛔ `login_challenge`（帳號需要驗證碼或兩步驟驗證）是永久性的，不可當成暫時性錯誤重試** — cloud.luke.cafe 上的登入驗證碼（Powerhouse captcha）、two-factor、Fluent 的 email 2FA 都會讓 `wp_authenticate()` 失敗，但不是帳密錯誤。CloudServer（#23 起）在 `POST identity`、`POST v3/connect`、`logs/{id}/detail` 遇到這類失敗時回 HTTP 403 + `data.error_code: 'login_challenge'`（Fluent 封鎖 IP、限流仍是 429，帳密錯誤的回應不變）。若當成暫時性錯誤：遷移永遠停在 pending、每天重試、沒有任何提示，根除後重新登入也一樣失敗；captcha 失敗還會被 Fluent 計數，email 2FA 每天寄一封驗證信給經銷商。所以（`ConnectionService::is_login_challenge()`）：(1) 不計入真實密碼閘門的失敗、也不觸發 429 冷卻；(2) 寫入 `power_partner_cloud_legacy_account_rejected`，reason 為 `login_challenge`——**不適用 24 小時過期重試**，之後 `status()`、點數明細、`Migration` 都不再自動送出真實密碼；(3) 遷移標 `failed`（reason `login_challenge`）；(4) **只有經銷商手動登入成功才清除**（`save_legacy_account()` / `delete_legacy_account()`）；(5) 手動登入收到它時回傳 CloudServer 的 message，不退回舊流程 `POST identity`（一樣過不了）。提示「此帳號啟用了登入驗證碼或兩步驟驗證，無法自動換成專屬密碼，請聯繫站長路可協助」（Power Partner 頁面與 wp-admin 首頁；共用帳號停用後改成全域）。⛔ 它不是「專屬密碼被拒」，不可加進 `CloudClient::CREDENTIAL_REJECTED_CODES`。另外，遷移**連續 3 天**（`MIGRATION_STUCK_AFTER`）停在 pending（不論原因，例如每天都 429）時提示「已連續 3 天無法自動換成專屬密碼，請到 Power Partner 重新登入一次；若仍失敗請聯繫站長路可」——起點記在 `power_partner_cloud_migration` 的 `since`，每日重試失敗不重設，手動重新登入才重新起算。
 
-40. **⛔ PowerCloud API key 只能給 wp-admin 的管理員，不可再送到前台** — `Bootstrap::enqueue_script()` 只在 `is_admin() && manage_options` 時輸出 `powercloud_api_key`；前台（含管理員逛前台）一律是空字串，只輸出 `powercloud_connected`（已登入且本站有 key）決定要不要顯示新架構分頁。key 的範圍是整個經銷商帳號，API 不認識本站客戶，所以前台 UserApp 一律打 `/power-partner/powercloud/sites`（`Domains\PowerCloud\Core\CustomerSiteApi`），由 PHP 持 key 呼叫 API。不可把 `powerCloudAxios` / `usePowerCloudAxiosWithApiKey` 用回 UserApp。**歸屬判斷**（`CustomerSites::owned_by()`）：綁在自己訂閱上，**或** `adminEmail` 與自己的 email 相同。兩條是「或」，不可改成「綁在別人訂閱上就不給看」：經銷商用自己的帳號代客戶下單時，訂閱屬於經銷商，`adminEmail` 卻是客戶的帳單 email（`SiteSync` 取 `get_billing_email()`），這樣改會讓客戶的站消失。**已知限制**：WordPress 不允許兩個帳號用同一個 email，但註冊與改 email 都不驗證信箱；`adminEmail` 沒有任何帳號在用時（例如原客戶後來改了 email），別人用它註冊就能取得該站。**回應**：只回 `CustomerSites::PUBLIC_FIELDS`（允許清單，對端新增欄位預設不外流）；寫入操作不轉送上游回應（可能帶憑證），失敗只取 `message`，log 也不寫回應原文。**清單抓取失敗（`fetch_websites()` 回 null）一律回 502**，不可當成「沒有站台」或放行寫入。**網域變更可能要數分鐘**：`patch_website()` 逾時 290 秒（比瀏覽器的 300 秒先結束），`pp_upstream_unavailable`、閘道逾時在前端顯示「結果未確認」而不是「失敗」，否則客戶會重送；只有 `not_owner` / `invalid_domain` / `pp_upstream_error` 才是確定失敗。**只修程式不會讓已外流的 key 失效**：要作廢 key 必須在 `api.wpsite.pro` 端處理，本站重新認證或「登出」只換本地 transient。
+40. **⛔ PowerCloud API key 只能給 wp-admin 的管理員，不可再送到前台** — `Bootstrap::enqueue_script()` 只在 `is_admin() && manage_options` 時輸出 `powercloud_api_key`；前台（含管理員逛前台）一律是空字串，只輸出 `powercloud_connected`（已登入且本站有 key）決定要不要顯示新架構分頁。key 的範圍是整個經銷商帳號，API 不認識本站客戶，所以前台 UserApp 一律打 `/power-partner/powercloud/sites`（`Domains\PowerCloud\Core\CustomerSiteApi`），由 PHP 持 key 呼叫 API。不可把 `powerCloudAxios` / `usePowerCloudAxiosWithApiKey` 用回 UserApp。**歸屬判斷**（`CustomerSites::owned_by()`）：綁在自己訂閱上，**或** `adminEmail` 與自己的 email 相同。兩條是「或」，不可改成「綁在別人訂閱上就不給看」：經銷商用自己的帳號代客戶下單時，訂閱屬於經銷商，`adminEmail` 卻是客戶的帳單 email（`SiteSync` 取 `get_billing_email()`），這樣改會讓客戶的站消失。**已知限制**：WordPress 不允許兩個帳號用同一個 email，但註冊與改 email 都不驗證信箱；`adminEmail` 沒有任何帳號在用時（例如原客戶後來改了 email），別人用它註冊就能取得該站。**回應**：只回 `CustomerSites::PUBLIC_FIELDS`（允許清單，對端新增欄位預設不外流）；寫入操作不轉送上游回應（可能帶憑證），失敗只取 `message`，log 也不寫回應原文。**清單抓取失敗（`fetch_websites()` 回 null）一律回 502**，不可當成「沒有站台」或放行寫入。**網域變更可能要數分鐘**：`patch_website()` 逾時 290 秒（比瀏覽器的 300 秒先結束），`pp_upstream_unavailable`、閘道逾時在前端顯示「結果未確認」而不是「失敗」，否則客戶會重送；只有 `not_owner` / `invalid_domain` / `pp_upstream_error` 才是確定失敗。**只修程式不會讓已外流的 key 失效**：要作廢 key 必須在 `api.wpsite.pro` 端處理，本站重新認證或「登出」只換本地 option 與 transient。
 41. **⛔ 前端打 `/power-partner/cloud/*` 時，query string 不可帶數字的 `author`** — Wordfence 的「Prevent discovery of usernames through '/?author=N' scans」在 WordPress 解析網址的 `request` filter 就檢查 `$_GET['author']`，是數字就直接輸出佈景主題的 404 頁並 `exit`，連 `/wp-json/` 底下也擋（`wordfenceClass::preventAuthorNScans`）。3.6.0 以前瀏覽器直連 cloud.luke.cafe 不受經銷商站的 Wordfence 影響，改走本站 proxy 後，開了這個選項的站授權碼列表全部 404（3.6.3 修正）。身分參數本來就由 `ProxyApi::ROUTES` 第 4 欄以 partner_id 覆寫，前端一律不送；症狀是回 HTML 404 而不是 REST 的 JSON 錯誤。

@@ -55,7 +55,7 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	public function set_up(): void {
 		parent::set_up();
-		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, 'test-api-key-123' );
+		\J7\PowerPartner\Api\PowerCloudApiKey::set( 'test-api-key-123' );
 		\update_option( Connect::PARTNER_ID_OPTION_NAME, 'test-partner-001' );
 		// 設定預設 7 天
 		$this->set_power_partner_settings( [ 'power_partner_disable_site_after_n_days' => 7 ] );
@@ -67,7 +67,7 @@ class DisableHooksSchedulingTest extends TestCase {
 	 * 清理（每個測試後執行）
 	 */
 	public function tear_down(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		\delete_option( Connect::PARTNER_ID_OPTION_NAME );
 		$this->clear_power_partner_settings();
 

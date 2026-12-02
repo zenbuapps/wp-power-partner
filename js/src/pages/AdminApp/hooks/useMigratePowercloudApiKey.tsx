@@ -10,7 +10,7 @@ import { kebab, powercloud_api_key } from '@/utils'
 const LEGACY_STORAGE_KEY = 'power-partner-powercloud-identity'
 
 /**
- * 將舊版存在 localStorage 的 PowerCloud API key 遷移到 server transient。
+ * 將舊版存在 localStorage 的 PowerCloud API key 遷移到 server（option，見 PHP Api\PowerCloudApiKey）。
  * 舊版使用 atomWithStorage，每個瀏覽器各自儲存；新版改為 server-side global key。
  * 升級後若 server 尚無 key 但 localStorage 有，則 POST 上去並清除舊資料。
  */

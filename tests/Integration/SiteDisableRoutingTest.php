@@ -42,7 +42,7 @@ class SiteDisableRoutingTest extends TestCase {
 	 */
 	public function set_up(): void {
 		parent::set_up();
-		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, 'test-api-key-123' );
+		\J7\PowerPartner\Api\PowerCloudApiKey::set( 'test-api-key-123' );
 		\update_option( Connect::PARTNER_ID_OPTION_NAME, 'test-partner-001' );
 	}
 
@@ -50,7 +50,7 @@ class SiteDisableRoutingTest extends TestCase {
 	 * 清理（每個測試後執行）
 	 */
 	public function tear_down(): void {
-		\delete_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		\J7\PowerPartner\Api\PowerCloudApiKey::delete();
 		\delete_option( Connect::PARTNER_ID_OPTION_NAME );
 		if ( $this->http_mock ) {
 			\remove_filter( 'pre_http_request', $this->http_mock, 10 );

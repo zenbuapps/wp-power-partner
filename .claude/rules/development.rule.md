@@ -226,7 +226,7 @@ inc/classes/Domains/
 9. 解不開憑證（`CredentialStore` log「解密失敗」/「host 不符」）— salts 被重產或站被 clone，視為未連線，重新登入即可
 
 ### PowerCloud 開站失敗?
-1. 確認 `power_partner_powercloud_api_key` transient 存在
+1. 確認 `power_partner_powercloud_api_key` option 存在（`PowerCloudApiKey::get()`；同名 transient 只是降版鏡像）
 2. 請管理員在**新架構權限** tab 重新認證
 3. 檢查 `power_partner` WC logs
 

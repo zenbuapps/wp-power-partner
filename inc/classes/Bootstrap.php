@@ -106,7 +106,7 @@ final class Bootstrap {
 
 		// ⛔ PowerCloud API key 可以操作經銷商底下的所有站台，只能給 wp-admin 的管理員（AdminApp）。
 		// 前台 UserApp 一律打 /power-partner/powercloud/sites，由 Domains\PowerCloud\Core\CustomerSiteApi 代為呼叫
-		$stored_key           = \get_transient( Api\Main::POWERCLOUD_API_KEY_TRANSIENT_KEY );
+		$stored_key           = Api\PowerCloudApiKey::get();
 		$has_powercloud_key   = \is_string( $stored_key ) && '' !== $stored_key;
 		$can_access_key       = \is_admin() && \current_user_can( 'manage_options' );
 		$powercloud_api_key   = $has_powercloud_key && $can_access_key ? $stored_key : '';
