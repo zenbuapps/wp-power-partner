@@ -79,7 +79,7 @@ class PowerCloudApiKeyStorageTest extends TestCase {
 
 		$this->assertSame( 200, $response->get_status() );
 		$this->assertSame( self::KEY, \get_option( PowerCloudApiKey::OPTION_NAME ) );
-		$this->assertFalse( \get_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY ), '不應再寫 transient' );
+		$this->assertSame( self::KEY, \get_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY ), '保留不過期的 transient 鏡像，降版回舊版仍讀得到' );
 
 		global $wpdb;
 		$autoload = $wpdb->get_var( $wpdb->prepare( "SELECT autoload FROM {$wpdb->options} WHERE option_name = %s", PowerCloudApiKey::OPTION_NAME ) ); // phpcs:ignore
@@ -161,5 +161,66 @@ class PowerCloudApiKeyStorageTest extends TestCase {
 		$this->assertNotSame( 'no_api_key', $result['reason'] );
 		\as_unschedule_all_actions( DailyBillingCron::RETRY_HOOK );
 		\delete_option( Connect::PARTNER_ID_OPTION_NAME );
+	}
+
+	/**
+	 * 降版相容：transient 鏡像被清掉後，下次讀取會從 option 補回，舊版仍讀得到
+	 *
+	 * @test
+	 * @group edge
+	 */
+	public function 鏡像transient被清掉後_讀取時從option補回(): void {
+		PowerCloudApiKey::set( self::KEY );
+		$this->wipe_all_transients();
+		$this->assertFalse( \get_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY ) );
+
+		$this->assertSame( self::KEY, PowerCloudApiKey::get() );
+		$this->assertSame( self::KEY, \get_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY ) );
+	}
+
+	/**
+	 * 降版期間舊版重新認證（只寫 transient）→ 再升級後以新 key 為準，不回到 option 裡的舊 key
+	 *
+	 * @test
+	 * @group edge
+	 */
+	public function 降版期間舊版寫入的新key_再升級後以新key為準(): void {
+		PowerCloudApiKey::set( self::KEY );
+		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY, 'pc-key-written-by-old-version' );
+
+		$this->assertSame( 'pc-key-written-by-old-version', FetchPowerCloud::get_powercloud_api_key( '0' ) );
+		$this->assertSame( 'pc-key-written-by-old-version', \get_option( PowerCloudApiKey::OPTION_NAME ) );
+	}
+
+	/**
+	 * 解除認證要清掉所有管理員的舊版 per-user transient，否則別的管理員讀取時又搬回舊 key
+	 *
+	 * @test
+	 * @group edge
+	 */
+	public function 解除認證會清掉其他管理員的舊版per_user_transient(): void {
+		$other_admin = $this->factory()->user->create( [ 'role' => 'administrator' ] );
+		\set_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY . '_' . $other_admin, self::KEY );
+		PowerCloudApiKey::set( self::KEY );
+
+		$this->call_api_key_route( 'DELETE' );
+
+		$this->assertFalse( \get_transient( Main::POWERCLOUD_API_KEY_TRANSIENT_KEY . '_' . $other_admin ) );
+		$this->assertNull( FetchPowerCloud::get_powercloud_api_key( (string) $other_admin ) );
+	}
+
+	/**
+	 * 解除認證後重新認證（key 遺失的站升級後的處置）：正常存回 option
+	 *
+	 * @test
+	 * @group happy
+	 */
+	public function 解除認證後可重新認證(): void {
+		$this->call_api_key_route( 'POST', [ 'api_key' => self::KEY ] );
+		$this->call_api_key_route( 'DELETE' );
+		$response = $this->call_api_key_route( 'POST', [ 'api_key' => 'pc-key-new' ] );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( 'pc-key-new', FetchPowerCloud::get_powercloud_api_key( '0' ) );
 	}
 }
