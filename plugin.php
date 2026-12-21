@@ -66,7 +66,7 @@ final class Plugin
 				'name'     => 'Powerhouse',
 				'slug'     => 'powerhouse',
 				'source'   => 'https://github.com/zenbuapps/wp-powerhouse/releases/latest/download/powerhouse.zip',
-				'version'  => '3.3.47',
+				'version'  => '3.6.4',
 				'required' => true,
 			],
 			[
