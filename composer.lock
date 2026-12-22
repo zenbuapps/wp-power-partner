@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "12124c504458fb33935b00589d9f4554",
+    "content-hash": "94a8cea756c06278ce3091e712477ef5",
     "packages": [
         {
             "name": "j7-dev/tgm-plugin-activation-forked",
@@ -58,16 +58,16 @@
         },
         {
             "name": "j7-dev/wp-plugin-trait",
-            "version": "0.2.7",
+            "version": "0.2.23",
             "source": {
                 "type": "git",
                 "url": "https://github.com/j7-dev/wp-plugin-trait.git",
-                "reference": "cba68371f38972862fe930f28d863b0870168255"
+                "reference": "5312cc7955c51a978f94282421adb33973df8300"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/j7-dev/wp-plugin-trait/zipball/cba68371f38972862fe930f28d863b0870168255",
-                "reference": "cba68371f38972862fe930f28d863b0870168255",
+                "url": "https://api.github.com/repos/j7-dev/wp-plugin-trait/zipball/5312cc7955c51a978f94282421adb33973df8300",
+                "reference": "5312cc7955c51a978f94282421adb33973df8300",
                 "shasum": ""
             },
             "require": {
@@ -76,19 +76,19 @@
             },
             "require-dev": {
                 "dealerdirect/phpcodesniffer-composer-installer": "@stable",
-                "php-stubs/woocommerce-stubs": "^9.1",
-                "php-stubs/wordpress-stubs": "^6.6",
+                "php-stubs/woocommerce-stubs": "@stable",
+                "php-stubs/wordpress-stubs": "@stable",
                 "phpcompatibility/php-compatibility": "@stable",
-                "phpstan/extension-installer": "^1.4.1",
-                "phpstan/phpstan": "^1.11.9",
+                "phpstan/extension-installer": "@stable",
+                "phpstan/phpstan": "@stable",
+                "phpunit/phpunit": "^9.6",
                 "squizlabs/php_codesniffer": "@stable",
                 "wp-coding-standards/wpcs": "@stable"
             },
             "type": "library",
             "autoload": {
                 "psr-4": {
-                    "J7\\WpUtils\\Traits\\": "src/traits/",
-                    "J7\\WpUtils\\Classes\\": "src/classes/"
+                    "J7\\WpUtils\\Traits\\": "src/traits/"
                 }
             },
             "notification-url": "https://packagist.org/downloads/",
@@ -112,9 +112,73 @@
             ],
             "support": {
                 "issues": "https://github.com/j7-dev/wp-plugin-trait/issues",
-                "source": "https://github.com/j7-dev/wp-plugin-trait/tree/0.2.7"
+                "source": "https://github.com/j7-dev/wp-plugin-trait/tree/0.2.23"
             },
-            "time": "2025-02-21T07:11:34+00:00"
+            "time": "2026-12-21T08:50:33+00:00",
+            "published-time": "2026-12-21T08:50:41+00:00"
+        },
+        {
+            "name": "j7-dev/wp-utils",
+            "version": "0.3.89",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/j7-dev/wp-utils.git",
+                "reference": "7c0df2c54bbea0fb7a7136e76b03dce8505837cc"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/j7-dev/wp-utils/zipball/7c0df2c54bbea0fb7a7136e76b03dce8505837cc",
+                "reference": "7c0df2c54bbea0fb7a7136e76b03dce8505837cc",
+                "shasum": ""
+            },
+            "require": {
+                "j7-dev/tgm-plugin-activation-forked": "1.2.5",
+                "j7-dev/wp-plugin-trait": "^0.2",
+                "yahnis-elsts/plugin-update-checker": "5.3"
+            },
+            "require-dev": {
+                "dealerdirect/phpcodesniffer-composer-installer": "@stable",
+                "php-stubs/woocommerce-stubs": "@stable",
+                "php-stubs/wordpress-stubs": "@stable",
+                "phpcompatibility/php-compatibility": "@stable",
+                "phpstan/extension-installer": "@stable",
+                "phpstan/phpstan": "@stable",
+                "squizlabs/php_codesniffer": "@stable",
+                "wp-coding-standards/wpcs": "@stable"
+            },
+            "type": "library",
+            "autoload": {
+                "psr-4": {
+                    "J7\\WpUtils\\Traits\\": "src/traits/",
+                    "J7\\WpUtils\\Classes\\": "src/classes/"
+                }
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "GPL-3.0-or-later"
+            ],
+            "authors": [
+                {
+                    "name": "JerryLiu",
+                    "email": "j7.dev.gg@gmail.com",
+                    "homepage": "https://github.com/j7-dev",
+                    "role": "Developer"
+                }
+            ],
+            "description": "Various WordPress classes and traits for WordPress",
+            "homepage": "https://github.com/j7-dev",
+            "keywords": [
+                "classes",
+                "traits",
+                "utils",
+                "wordpress"
+            ],
+            "support": {
+                "issues": "https://github.com/j7-dev/wp-utils/issues",
+                "source": "https://github.com/j7-dev/wp-utils/tree/0.3.89"
+            },
+            "time": "2026-04-14T10:46:42+00:00",
+            "published-time": "2026-04-14T10:47:11+00:00"
         },
         {
             "name": "kucrut/vite-for-wp",
@@ -5226,5 +5290,5 @@
     "prefer-lowest": false,
     "platform": {},
     "platform-dev": {},
-    "plugin-api-version": "2.6.0"
+    "plugin-api-version": "2.11.0"
 }
