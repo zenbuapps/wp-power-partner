@@ -1,7 +1,11 @@
 import React from 'react'
 import { DataType } from './types'
 import { Tooltip } from 'antd'
-import { TSubscriptionsNextPayment } from './hooks/useSubscriptionsNextPayment'
+import {
+	TNextPaymentsStatus,
+	TSubscriptionsNextPayment,
+} from './hooks/useSubscriptionsNextPayment'
+import { toSubscriptionId } from './utils'
 import dayjs from 'dayjs'
 import { InfoCircleOutlined } from '@ant-design/icons'
 
@@ -11,13 +15,22 @@ const LIMIT_UNIT_MAP = {
 	years: '年',
 }
 
+/** 沒有下次付款日時的提示；查詢完成前不能說成已關閉自動續約 */
+const NO_NEXT_PAYMENT_TITLE_MAP: Record<TNextPaymentsStatus, string> = {
+	loading: '下次付款日載入中',
+	error: '暫時無法取得下次付款日，請重新整理頁面再試',
+	success: '已關閉自動續約',
+}
+
 const ExpireDate = ({
 	record,
 	nextPayments,
+	nextPaymentsStatus,
 	containerRef,
 }: {
 	record: DataType
 	nextPayments: TSubscriptionsNextPayment[]
+	nextPaymentsStatus: TNextPaymentsStatus
 	containerRef: React.RefObject<HTMLDivElement>
 }) => {
 	const {
@@ -26,18 +39,18 @@ const ExpireDate = ({
 		limit_unit,
 		post_status,
 		expire_date,
-		subscription_id,
 	} = record
-	if (!!subscription_id) {
+	const subscription_id = toSubscriptionId(record.subscription_id)
+	if (subscription_id) {
 		const nextPayment = nextPayments.find(
-			(payment) => payment.id === subscription_id,
+			(payment) => toSubscriptionId(payment.id) === subscription_id,
 		)
 
 		if (!nextPayment || !nextPayment?.time) {
 			return (
 				<>
 					<Tooltip
-						title="已關閉自動續約"
+						title={NO_NEXT_PAYMENT_TITLE_MAP[nextPaymentsStatus]}
 						getPopupContainer={() => containerRef?.current as HTMLElement}
 					>
 						<InfoCircleOutlined className="mr-2" />
