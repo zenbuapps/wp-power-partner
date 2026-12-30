@@ -11,11 +11,11 @@ type TProduct = {
 
 export const useProducts = () => {
 	const identity = useAtomValue(identityAtom)
-	const user_id = identity?.data?.user_id || '0'
+	const user_id = identity?.data?.user_id
 
 	const result = useQuery({
 		queryKey: ['license-codes/products'],
-		queryFn: () => cloudAxios.get(`/license-codes/products?user_id=${user_id}`),
+		queryFn: () => cloudAxios.get('/license-codes/products'),
 		staleTime: 1000 * 60 * 60 * 24,
 		gcTime: 1000 * 60 * 60 * 24,
 		enabled: !!user_id,
