@@ -126,7 +126,7 @@ Customer buys subscription
 
 - **`Core\LifeCycle`** — `INITIAL_PAYMENT_COMPLETE` 建立 LCs；`SUBSCRIPTION_FAILED` 排程停用（延遲 4 小時）；`SUBSCRIPTION_SUCCESS` 恢復（帶 `legacy_on_not_owner`）。成敗看 HTTP 2xx（`CloudClient::is_success()`），失敗統一走 `log_failure()`：備註「❌失敗」+ error log；建立失敗時不寫 `lc_id`。
 - **`Core\Api`** — 管理端授權碼 REST API。
-- **`Services\SubscriptionLicenseCodes`** — Abstract。讀取訂閱綁定的授權碼（相容傳統訂單表與 HPOS），`get_expirable_ids()`（排程時）與 `partition_expirable()`（執行時）是停用範圍的唯一判斷，見 CLAUDE.md 常見陷阱 42。
+- **`Services\SubscriptionLicenseCodes`** — Abstract。讀取訂閱綁定的授權碼（相容傳統訂單表與 HPOS），`get_expirable_ids()`（排程時）與 `partition_expirable()`（執行時）是停用範圍的唯一判斷，見 CLAUDE.md 常見陷阱 43。
 - **`Subscription\Utils\LiveBinding`** — Abstract。停用前確認同一個授權碼沒有綁在其他有效訂閱上，判斷不出來就視為有效。
 - **`Services\ExpireHandler`** — ActionScheduler 包裝，延遲 LC 停用（`license-codes/expire`，帶 `legacy_on_not_owner`；失敗走 `LifeCycle::log_failure()`）。
 

@@ -442,9 +442,7 @@ final class CloudClient {
 
 		$body = null;
 		if ( 'GET' === $method ) {
-			if ( $params ) {
-				$url = \add_query_arg( $params, $url );
-			}
+			$url = self::with_query( $url, $params );
 		} elseif ( $params ) {
 			$body = \wp_json_encode( $params );
 			if ( false === $body ) {
@@ -462,5 +460,28 @@ final class CloudClient {
 		}
 
 		return \wp_remote_request( $url, $request_args );
+	}
+
+	/**
+	 * 把 query 參數接到網址後面，參數名與值一律編碼
+	 *
+	 * 不用 add_query_arg()：它假設傳入的值已經編碼過，含 `&`、`+`、`%` 的搜尋字會送出錯誤的參數。
+	 * null 與 false 照 add_query_arg() 的行為省略，true 送出 1。
+	 *
+	 * @param string               $url    網址（可以已帶 query）
+	 * @param array<string, mixed> $params query 參數
+	 * @return string
+	 */
+	private static function with_query( string $url, array $params ): string {
+		$query = http_build_query(
+			array_filter( $params, static fn( $value ) => null !== $value && false !== $value ),
+			'',
+			'&',
+			PHP_QUERY_RFC3986
+		);
+		if ( '' === $query ) {
+			return $url;
+		}
+		return $url . ( str_contains( $url, '?' ) ? '&' : '?' ) . $query;
 	}
 }

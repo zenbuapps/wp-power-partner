@@ -572,6 +572,91 @@ class CloudConnectionTest extends TestCase {
 		$this->assertSame( $this->legacy_basic(), $sent['headers']['Authorization'] ?? null );
 	}
 
+	/** 四個 GET 轉送端點都只送端點自己的參數（純文字永久連結的站帶有 rest_route） */
+	public function test_proxy只轉送端點參數_不含REST框架參數(): void {
+		\wp_set_current_user( $this->admin_id );
+		$this->given_dealer();
+
+		foreach ( [
+			'apps'                   => 'user_id',
+			'logs'                   => 'user_id',
+			'license-codes'          => 'author',
+			'license-codes/products' => 'user_id',
+		] as $path => $identity_param ) {
+			$this->routes[ "GET {$path}" ] = [ 200, [ 'data' => [ 'list' => [] ] ] ];
+
+			$response = $this->proxy(
+				'GET',
+				$path,
+				[
+					'rest_route' => "/power-partner/cloud/{$path}",
+					'_method'    => 'GET',
+					'_envelope'  => '1',
+					'_wpnonce'   => 'x',
+					'offset'     => '10',
+				]
+			);
+
+			$this->assertSame( 200, $response->get_status(), $path );
+			$sent = $this->sent( 'GET', $path );
+			$this->assertCount( 1, $sent, $path );
+			$this->assertSame(
+				[
+					$identity_param => '777',
+					'offset'        => '10',
+				],
+				$sent[0]['query'],
+				$path
+			);
+			$this->assertSame( $this->dealer_basic(), $sent[0]['headers']['Authorization'] ?? null, $path );
+		}
+	}
+
+	/** 搜尋字原樣送達，不影響其他參數 */
+	public function test_搜尋字含特殊字元時原樣送達(): void {
+		\wp_set_current_user( $this->customer_id );
+		$this->routes['GET license-codes'] = [ 200, [ 'data' => [ 'list' => [] ] ] ];
+
+		foreach ( [ '中文 A&B', '100%', 'a+b=c', '#1', '' ] as $search ) {
+			$this->requests = [];
+			$this->proxy(
+				'GET',
+				'license-codes',
+				[
+					'search'  => $search,
+					'orderby' => 'ID',
+				]
+			);
+
+			$query = $this->sent( 'GET', 'license-codes' )[0]['query'];
+			$this->assertSame( $search, $query['search'] ?? null );
+			$this->assertSame( 'ID', $query['orderby'] ?? null );
+			$this->assertSame( '777', $query['author'] ?? null );
+			$this->assertSame( (string) $this->customer_id, $query['customer_id'] ?? null );
+		}
+	}
+
+	/** GET 參數的型別處理與網址組成 */
+	public function test_GET參數的省略規則與網址組成(): void {
+		$this->routes['GET apps'] = [ 200, [] ];
+		$base                     = Bootstrap::instance()->base_url . '/wp-json/power-partner-server/apps';
+
+		foreach ( [
+			[ 'apps', [], '' ],
+			[ 'apps', [ 'user_id' => '777' ], '?user_id=777' ],
+			[ 'apps', [ 'n' => -1, 'zero' => 0, 'empty' => '' ], '?n=-1&zero=0&empty=' ],
+			[ 'apps', [ 'a' => null, 'b' => false, 'c' => true ], '?c=1' ],
+			[ 'apps', [ 'a' => null ], '' ],
+			[ 'apps', [ 'ids' => [ 3, 5 ] ], '?ids%5B0%5D=3&ids%5B1%5D=5' ],
+			[ 'apps?x=1', [ 'b' => 'y z' ], '?x=1&b=y%20z' ],
+			[ 'apps?x=1', [], '?x=1' ],
+		] as [ $endpoint, $params, $expected ] ) {
+			$this->requests = [];
+			CloudClient::instance()->request( 'GET', $endpoint, $params );
+			$this->assertSame( $base . $expected, $this->requests[0]['url'] );
+		}
+	}
+
 	/** @group security */
 	public function test_proxy一般會員只能查自己的站(): void {
 		\wp_set_current_user( $this->customer_id );
