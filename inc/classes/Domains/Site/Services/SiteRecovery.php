@@ -16,7 +16,8 @@ use J7\PowerPartner\Plugin;
  * 每日、外掛啟用、版本變更時檢查一次「進度還沒完成、卻沒有排程」的網站，重新排進去。
  *
  * 這裡只讀本站資料與排程，不連主機端；要不要停用或打開，仍由原本的 callback 重新確認後決定。
- * 先補等待打開的，那是付費中的客戶。
+ * 先補訂閱仍有效的，那是付費中的客戶：等待打開的，以及停用還沒做完、外掛停用期間訂閱就恢復的。
+ * 後者照原本的進度補排，callback 看到訂閱已有效會交給 SiteStarter，只打開確定因訂閱結束而停的。
  *
  * @phpstan-import-type State from SiteState
  */
@@ -30,6 +31,9 @@ abstract class SiteRecovery {
 
 	/** @var int 補排的項目彼此間隔幾秒，避免同時對主機端送出大量請求 */
 	const SPACING = 30;
+
+	/** @var string 停用還沒做完、訂閱就恢復的補排原因 */
+	const RESTORED = '停用途中訂閱已恢復';
 
 	/**
 	 * 註冊檢查的 callback，並掛在既有的每日排程上
@@ -54,9 +58,9 @@ abstract class SiteRecovery {
 	}
 
 	/**
-	 * 檢查一批；等待打開的全部看完，才看停用的
+	 * 檢查一批；訂閱仍有效的全部看完，才看已結束的
 	 *
-	 * @param bool $is_stopping 是否已經在看停用的
+	 * @param bool $is_stopping 是否已經在看已結束的（等待停用）
 	 * @param int  $after_id    上一批最後一筆 meta 的 id
 	 * @return void
 	 */
@@ -83,7 +87,7 @@ abstract class SiteRecovery {
 	 *
 	 * @param int    $subscription_id 訂閱 id
 	 * @param string $site_id         網站 id
-	 * @param bool   $is_stopping     這一批是停用的，還是等待打開的
+	 * @param bool   $is_stopping     這一批是訂閱已結束、等待停用的，還是訂閱仍有效的
 	 * @param int    $delay           最快幾秒後執行
 	 * @return bool 是否補排了
 	 */
@@ -93,16 +97,27 @@ abstract class SiteRecovery {
 		if ( ! $subscription || ! $state || ! $state['next_at'] || ! in_array( $state['step'], self::get_steps( $is_stopping ), true ) ) {
 			return false;
 		}
-		// 停用的只補仍已結束的，等待打開的只補仍有效的；已改綁的都不補
+		// 訂閱狀態在查詢後可能又變了；已改綁的都不補
 		if ( LiveBinding::is_ended( $subscription ) !== $is_stopping || ! SiteState::is_managed_by( $subscription, $site_id ) ) {
 			return false;
 		}
 		if ( SiteState::has_schedule( $subscription, $site_id ) ) {
 			return false;
 		}
-		if ( SiteState::is_schedule_canceled( $subscription, $site_id, $state ) ) {
-			self::respect_cancellation( $subscription, $site_id, $state );
+		$is_restored = ! $is_stopping && SiteState::STEP_STARTING !== $state['step'];
+		// 恢復之前取消的是停用，不代表不要打開；補排之後又被取消才是
+		if ( ( ! $is_restored || self::RESTORED === $state['reason'] ) && SiteState::is_schedule_canceled( $subscription, $site_id, $state ) ) {
+			self::respect_cancellation( $subscription, $site_id, $state, $is_stopping );
 			return false;
+		}
+		if ( $is_restored ) {
+			$state = [
+				...$state,
+				'failures' => 0,
+				'reason'   => self::RESTORED,
+				// 不必等到原定的停用重試時間
+				'next_at'  => 0,
+			];
 		}
 
 		$next_at = SiteState::schedule( $subscription, $site_id, $state, max( $delay, $state['next_at'] - time() ) );
@@ -124,11 +139,12 @@ abstract class SiteRecovery {
 	 * @param \WC_Subscription $subscription 訂閱
 	 * @param string           $site_id      網站 id
 	 * @param State            $state        目前進度
+	 * @param bool             $is_stopping  訂閱已結束、等待停用的
 	 * @return void
 	 */
-	private static function respect_cancellation( \WC_Subscription $subscription, string $site_id, array $state ): void {
+	private static function respect_cancellation( \WC_Subscription $subscription, string $site_id, array $state, bool $is_stopping ): void {
 		$reason = '排程已被手動取消';
-		if ( SiteState::STEP_STARTING !== $state['step'] ) {
+		if ( $is_stopping ) {
 			SiteDisabler::give_up( $subscription, $site_id, $state, $reason );
 			return;
 		}
@@ -150,23 +166,24 @@ abstract class SiteRecovery {
 	 *
 	 * 只掃本功能的 meta，meta_key 有索引；已完成、已放棄、不需要排程的不會列出。
 	 *
-	 * @param bool $is_stopping 停用的，還是等待打開的
+	 * @param bool $is_stopping 訂閱已結束、等待停用的，還是訂閱仍有效的
 	 * @param int  $after_id    從哪一筆 meta 之後開始
 	 * @return array<int, object{id: string, subscription_id: string, meta_key: string}>
 	 */
 	private static function find( bool $is_stopping, int $after_id ): array {
 		global $wpdb;
 
-		[ $table, $id, $owner_id ] = Base::is_hpos()
-		? [ "{$wpdb->prefix}wc_orders_meta", 'id', 'order_id' ]
-		: [ $wpdb->postmeta, 'meta_id', 'post_id' ];
+		[ $from, $id, $owner_id, $status ] = Base::is_hpos()
+		? [ "{$wpdb->prefix}wc_orders_meta m INNER JOIN {$wpdb->prefix}wc_orders s ON s.id = m.order_id", 'm.id', 'm.order_id', 's.status' ]
+		: [ "{$wpdb->postmeta} m INNER JOIN {$wpdb->posts} s ON s.ID = m.post_id", 'm.meta_id', 'm.post_id', 's.post_status' ];
 
 		$patterns = array_map(
 			static fn( string $step ): string => '%' . $wpdb->esc_like( '"step";' . serialize( $step ) ) . '%', // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions
 			self::get_steps( $is_stopping )
 		);
-		$sql      = "SELECT {$id} AS id, {$owner_id} AS subscription_id, meta_key FROM {$table}
-			WHERE meta_key LIKE %s AND {$id} > %d AND meta_value NOT LIKE %s
+		$operator = $is_stopping ? 'IN' : 'NOT IN';
+		$sql      = "SELECT {$id} AS id, {$owner_id} AS subscription_id, meta_key FROM {$from}
+			WHERE meta_key LIKE %s AND {$id} > %d AND {$status} {$operator} ( 'wc-cancelled', 'wc-expired', 'trash' ) AND meta_value NOT LIKE %s
 			AND (" . implode( ' OR ', array_fill( 0, count( $patterns ), 'meta_value LIKE %s' ) ) . ")
 			ORDER BY {$id} ASC LIMIT %d";
 		/** @var array<int, object{id: string, subscription_id: string, meta_key: string}>|null $rows */
@@ -179,10 +196,11 @@ abstract class SiteRecovery {
 	/**
 	 * 需要有排程接手的進度
 	 *
-	 * @param bool $is_stopping 停用的，還是等待打開的
+	 * @param bool $is_stopping 訂閱已結束、等待停用的，還是訂閱仍有效的
 	 * @return array<int, string>
 	 */
 	private static function get_steps( bool $is_stopping ): array {
-		return $is_stopping ? [ SiteState::STEP_PENDING, SiteState::STEP_VERIFYING, SiteState::STEP_RETRYING ] : [ SiteState::STEP_STARTING ];
+		$steps = [ SiteState::STEP_PENDING, SiteState::STEP_VERIFYING, SiteState::STEP_RETRYING ];
+		return $is_stopping ? $steps : [ SiteState::STEP_STARTING, ...$steps ];
 	}
 }

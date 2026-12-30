@@ -94,6 +94,27 @@ test('訂閱有效但網站停著時提示，開著或沒有有效訂閱時不�
 	assert.match(getSiteFlag(live('start_failed'), 'unknown').title, /無法確認/)
 })
 
+test('停用途中或停用後恢復訂閱：說明是因訂閱結束而停的', () => {
+	const live = (step, next_at) =>
+		site({ ended: false, active: true, progress: { step, reason: 'x', next_at } })
+	const restored = getSiteFlag(live('restored', '2026-12-31 10:00'), 'closed')
+	assert.equal(restored.title, '訂閱有效，網站沒有打開')
+	assert.equal(
+		restored.detail,
+		'停用網站的途中訂閱已恢復，將於 2026-12-31 10:00 確認，因訂閱結束而停的會自動打開'
+	)
+	assert.equal(
+		getSiteFlag(live('restored', null), 'closed').detail,
+		'停用網站的途中訂閱已恢復，稍後會自動確認，因訂閱結束而停的會自動打開'
+	)
+	assert.equal(
+		getSiteFlag(live('stopped', null), 'closed').detail,
+		'因訂閱結束而停用，恢復後沒有自動打開。請手動啟用'
+	)
+	assert.equal(getSiteFlag(live('stopped', null), 'open'), null)
+	assert.equal(getSiteFlag(live('restored', null), 'open'), null)
+})
+
 test('篩選：只留還開著或無法確認的，清單裡沒有的另外計數', () => {
 	const sites = [
 		{ id: 'a', openState: 'open' },

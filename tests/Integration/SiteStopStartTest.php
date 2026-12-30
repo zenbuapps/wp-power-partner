@@ -1448,11 +1448,11 @@ class SiteStopStartTest extends TestCase {
 	}
 
 	/** @dataProvider storages */
-	public function test_已續訂_改綁_已完成或已放棄的不補排( string $storage ): void {
+	public function test_改綁_已完成或已放棄的不補排( string $storage ): void {
 		$this->storage = $storage;
 		$cases         = [];
 		foreach ( [ 'pending', 'verifying', 'retrying' ] as $step ) {
-			$cases[] = [ 'active', $step, true ];
+			$cases[] = [ 'active', $step, false ];
 			$cases[] = [ 'cancelled', $step, false ];
 		}
 		foreach ( [ 'done', 'failed', 'start_failed' ] as $step ) {
@@ -1535,6 +1535,157 @@ class SiteStopStartTest extends TestCase {
 			$this->assertSame( $step, $this->listed( $site_id )['progress']['step'] );
 			$this->assertStringContainsString( '排程已被手動取消', $this->notes( $id ) );
 		}
+	}
+
+	/** 外掛停用期間恢復訂閱：本站的流程都沒有執行，只有訂閱狀態變了 */
+	private function restore_without_plugin( int $id ): void {
+		$this->set_status_elsewhere( $id, 'active' );
+		SiteState::clear_cache( $id );
+	}
+
+	/** @dataProvider hosts */
+	public function test_停用還沒做完_外掛停用期間恢復訂閱_補排後會打開( string $storage, string $site_id ): void {
+		$this->storage = $storage;
+		// 舊架構做完才回應，沒收到回應才會停在「還沒確認結果」
+		$this->late_reply = self::WPCD === $site_id ? [ 504, '' ] : null;
+		$id               = $this->create_subscription( [ $site_id ] );
+		$this->end_and_disable( $id );
+		$this->finish_jobs();
+		$this->late_reply = null;
+		$this->lose_schedule( $id );
+		$this->restore_without_plugin( $id );
+		$this->assertFalse( $this->open[ $site_id ] );
+		$this->assertSame( 'restored', $this->listed( $site_id )['progress']['step'] ?? null );
+
+		$requests = $this->requests;
+		$this->run_recovery();
+		$this->assertSame( $requests, $this->requests, '檢查本身不連主機端' );
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+		$this->run_recovery();
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ), '重複檢查不重複補排' );
+		$this->assertNotNull( $this->listed( $site_id )['progress']['next_at'] );
+
+		$this->run_all( $id );
+		$this->assertTrue( $this->open[ $site_id ] );
+		$this->assertCount( 1, $this->sent( 'start' ) );
+		$this->assertCount( 1, $this->sent( 'stop' ) );
+		$this->assertStringContainsString( '已重新啟用網站', $this->notes( $id ) );
+		$this->assertNull( $this->listed( $site_id )['progress'] );
+		$this->run_recovery();
+		$this->assertSame( [], $this->pending( self::RETRY, $id ) );
+	}
+
+	/** @return array<string, array<int, mixed>> 儲存方式 × 網站 × 進度 */
+	public function not_ours(): array {
+		return $this->with_storages(
+			[
+				'停用前就停著，還沒送出'   => [ self::WPCD, [ 'step' => 'pending' ] ],
+				'停用被拒絕，後來被人停掉' => [ self::CLOUD, [ 'step' => 'retrying' ] ],
+				'沒看到停用前開著'       => [ self::CLOUD, [ 'step' => 'verifying', 'sent_at' => time() ] ],
+				'隔太久分不清是誰停的'   => [ self::WPCD, [ 'step' => 'verifying', 'was_open' => true, 'sent_at' => time() - 2 * HOUR_IN_SECONDS ] ],
+			]
+		);
+	}
+
+	/**
+	 * @dataProvider not_ours
+	 * @param array<string, mixed> $state 外掛停用時的進度
+	 */
+	public function test_外掛停用期間恢復訂閱_不是因訂閱結束而停的不打開( string $storage, string $site_id, array $state ): void {
+		$this->storage          = $storage;
+		$this->open[ $site_id ] = false;
+		$id                     = $this->create_subscription( [ $site_id ] );
+		$this->write_state( $id, $site_id, $state );
+		$this->assertSame( 'restored', $this->listed( $site_id )['progress']['step'] ?? null );
+		$this->assertNull( $this->listed( $site_id )['progress']['next_at'], '還沒補排，不顯示已經過去的時間' );
+
+		$this->run_recovery();
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+		$this->run_all( $id );
+		$this->assertFalse( $this->open[ $site_id ] );
+		$this->assertSame( [], [ ...$this->sent( 'start' ), ...$this->sent( 'stop' ) ] );
+		$this->assertNull( $this->listed( $site_id )['progress'] );
+	}
+
+	/** @dataProvider hosts */
+	public function test_外掛停用期間恢復訂閱_網站還開著就維持不動( string $storage, string $site_id ): void {
+		$this->storage      = $storage;
+		$this->stop_replies = [ [ 500, '{"status":500,"message":"x"}' ] ];
+		$id                 = $this->create_subscription( [ $site_id ] );
+		$this->end_and_disable( $id );
+		$this->lose_schedule( $id );
+		$this->restore_without_plugin( $id );
+		$this->run_recovery();
+		$this->run_all( $id );
+		$this->assertTrue( $this->open[ $site_id ] );
+		$this->assertCount( 1, $this->sent( 'stop' ) );
+		$this->assertSame( [], $this->sent( 'start' ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_外掛停用期間恢復等著的那筆_網站會打開( string $storage ): void {
+		$this->storage = $storage;
+		$ids           = [ $this->create_subscription( [ self::CLOUD ] ), $this->create_subscription( [ self::CLOUD ] ) ];
+		$this->end_both( ...$ids );
+		$this->finish_jobs();
+		$this->lose_schedule( $ids[0] );
+		$this->lose_schedule( $ids[1] );
+		$this->restore_without_plugin( $ids[1] );
+
+		$this->run_recovery();
+		$this->run_both( $ids[1], $ids[0] );
+		$this->assertTrue( $this->open[ self::CLOUD ], $this->notes( $ids[1] ) );
+		$this->assertCount( 1, $this->sent( 'start' ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_恢復後補排的又被取消_就不再補排( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $id );
+		$this->finish_jobs();
+		// 取消的是「確認停用」，之後訂閱恢復了：仍要確認網站有沒有打開
+		\ActionScheduler::store()->cancel_action( array_key_first( $this->pending( self::RETRY, $id ) ) );
+		$this->restore_without_plugin( $id );
+		$this->run_recovery();
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+
+		\ActionScheduler::store()->cancel_action( array_key_first( $this->pending( self::RETRY, $id ) ) );
+		$this->run_recovery();
+		$this->assertSame( [], $this->pending( self::RETRY, $id ) );
+		$this->assertSame( 'start_failed', $this->listed( self::CLOUD )['progress']['step'] );
+		$this->assertStringContainsString( '排程已被手動取消', $this->notes( $id ) );
+		$this->assertSame( [], $this->sent( 'start' ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_停用途中恢復的和等待啟用的一樣先補( string $storage ): void {
+		$this->storage = $storage;
+		$ended         = $this->create_subscription( [ self::CLOUD ] );
+		$this->set_status( $ended, 'cancelled' );
+		$this->write_state( $ended, self::CLOUD, [ 'step' => 'retrying' ] );
+		$live = $this->create_subscription( [ self::WPCD ] );
+		$this->write_state( $live, self::WPCD, [ 'step' => 'verifying', 'is_ours' => true ] );
+
+		SiteRecovery::run();
+		$this->assertCount( 1, $this->pending( self::RETRY, $live ) );
+		$this->assertCount( 0, $this->pending( self::RETRY, $ended ) );
+	}
+
+	/** @dataProvider hosts */
+	public function test_已停用後在外掛停用期間恢復_列表寫明是因訂閱結束而停( string $storage, string $site_id ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ $site_id ] );
+		$this->end_and_disable( $id );
+		$this->run_all( $id );
+		$this->restore_without_plugin( $id );
+		$this->run_recovery();
+		$this->assertSame( [], $this->pending( self::RETRY, $id ) );
+		$this->assertSame( 'stopped', $this->listed( $site_id )['progress']['step'] ?? null );
+
+		// 有人手動停的，不可說是因訂閱結束而停
+		$this->write_state( $id, $site_id, [ 'step' => 'done', 'next_at' => 0 ] );
+		$this->assertNull( $this->listed( $site_id )['progress'] );
 	}
 
 	/** @dataProvider storages */

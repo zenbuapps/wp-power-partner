@@ -245,6 +245,7 @@ final class SiteStatusApi {
 		$ended      = self::is_ended( $site_id, $subscriptions );
 		$disable_at = [];
 		$progress   = null;
+		$leftover   = null;
 		$is_active  = false;
 		$rows       = [];
 
@@ -258,6 +259,8 @@ final class SiteStatusApi {
 			$state     = SiteState::get( $subscription, $site_id );
 			if ( $state && in_array( $state['step'], $ended ? self::STOP_STEPS : self::START_STEPS, true ) ) {
 				$progress ??= $state;
+			} elseif ( $state && ! $ended ) {
+				$leftover ??= self::describe_leftover( $state );
 			}
 			$scheduled = $ended ? \as_next_scheduled_action( DisableSiteScheduler::get_hook(), [ [ 'subscription_id' => $subscription->get_id() ] ] ) : false;
 			if ( is_int( $scheduled ) ) {
@@ -270,11 +273,29 @@ final class SiteStatusApi {
 			'ended'         => $ended,
 			'active'        => $is_active,
 			'disable_at'    => $disable_at ? self::format( min( $disable_at ) ) : null,
-			'progress'      => $progress ? [
+			'progress'      => ! $progress ? $leftover : [
 				'step'    => $progress['step'],
 				'reason'  => $progress['reason'],
 				'next_at' => $progress['next_at'] ? self::format( $progress['next_at'] ) : null,
-			] : null,
+			],
+		];
+	}
+
+	/**
+	 * 訂閱仍有效，卻留著停用的進度：外掛停用期間恢復了訂閱，本站當時沒有處理
+	 *
+	 * @param State $state 進度
+	 * @return array{step: string, reason: string, next_at: string|null}|null restored 會再確認並打開；stopped 是本站停的，但不會自動打開
+	 */
+	private static function describe_leftover( array $state ): ?array {
+		if ( ! $state['next_at'] && ! $state['is_ours'] ) {
+			return null;
+		}
+		return [
+			'step'    => $state['next_at'] ? 'restored' : 'stopped',
+			'reason'  => '',
+			// 時間已過代表排程遺失，等著補排
+			'next_at' => $state['next_at'] > time() ? self::format( $state['next_at'] ) : null,
 		];
 	}
 

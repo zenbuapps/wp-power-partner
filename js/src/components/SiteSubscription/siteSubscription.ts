@@ -13,9 +13,19 @@ export type TSiteSubscription = {
 	/** 寬限期內的預計停用時間 */
 	disable_at: string | null
 
-	/** 訂閱已結束時是停用的進度，仍有效時是重新打開的進度；沒有未完成的處理時為 null */
+	/**
+	 * 訂閱已結束時是停用的進度，仍有效時是重新打開的進度；沒有未完成的處理時為 null。
+	 * restored 是停用途中訂閱就恢復，會再確認；stopped 是因訂閱結束而停，但不會自動打開
+	 */
 	progress: {
-		step: 'verifying' | 'retrying' | 'failed' | 'starting' | 'start_failed'
+		step:
+			| 'verifying'
+			| 'retrying'
+			| 'failed'
+			| 'starting'
+			| 'start_failed'
+			| 'restored'
+			| 'stopped'
 		reason: string
 		next_at: string | null
 	} | null
@@ -42,6 +52,23 @@ export type TSiteFlag = {
 	detail?: string
 }
 
+/** 網站沒有打開的原因，以及接下來會不會自動打開 */
+const getClosedDetail = (progress: TSiteSubscription['progress']): string => {
+	const { step, reason, next_at } = progress ?? {}
+	switch (step) {
+		case 'starting':
+			return `${reason}，將於 ${next_at} 再次確認`
+		case 'start_failed':
+			return `自動打開失敗：${reason}。請手動啟用`
+		case 'restored':
+			return `停用網站的途中訂閱已恢復，${next_at ? `將於 ${next_at} 確認` : '稍後會自動確認'}，因訂閱結束而停的會自動打開`
+		case 'stopped':
+			return '因訂閱結束而停用，恢復後沒有自動打開。請手動啟用'
+		default:
+			return '不是因訂閱結束而停用，或無法確認原因，不會自動打開。如需打開請手動啟用'
+	}
+}
+
 /** 訂閱有效，網站卻沒有打開 */
 const getClosedFlag = (
 	{ progress }: TSiteSubscription,
@@ -50,19 +77,13 @@ const getClosedFlag = (
 	// 沒有在重新打開的網站查不到狀態時不標，免得每個異常的網站都出現提示
 	if (openState === 'open' || (openState === 'unknown' && !progress)) return null
 
-	const { step, reason, next_at } = progress ?? {}
 	return {
 		color: 'warning',
 		title:
 			openState === 'closed'
 				? '訂閱有效，網站沒有打開'
 				: '訂閱有效，無法確認網站是否已打開',
-		detail:
-			step === 'starting'
-				? `${reason}，將於 ${next_at} 再次確認`
-				: step === 'start_failed'
-					? `自動打開失敗：${reason}。請手動啟用`
-					: '不是因訂閱結束而停用，或無法確認原因，不會自動打開。如需打開請手動啟用',
+		detail: getClosedDetail(progress),
 	}
 }
 
