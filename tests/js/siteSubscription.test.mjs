@@ -26,12 +26,16 @@ const site = (extra = {}) => ({
 	subscriptions: [{ id: 1, status: '已取消', customer: '客戶' }],
 	ended: true,
 	disable_at: null,
+	progress: null,
 	...extra,
 })
+const progress = (step) =>
+	site({ progress: { step, reason: '主機端忙碌', next_at: '2026-12-31 10:00' } })
+
 test('只標示訂閱已結束、而且沒有停用的網站', () => {
 	assert.equal(getSiteFlag(undefined, 'open'), null)
 	assert.equal(getSiteFlag(site({ ended: false }), 'open'), null)
-	assert.equal(getSiteFlag(site(), 'closed'), null)
+	assert.equal(getSiteFlag(progress('failed'), 'closed'), null)
 	assert.equal(getSiteFlag(site(), 'open').title, '訂閱已結束，網站還開著')
 })
 
@@ -42,6 +46,18 @@ test('寬限期內只寫預計停用日期，不當成異常', () => {
 		title: '訂閱已結束',
 		detail: '預計 2027-01-06 10:00 停用網站',
 	})
+})
+
+test('停用進度：確認中、重試中、不再重試', () => {
+	assert.match(getSiteFlag(progress('verifying'), 'open').title, /停用中/)
+	assert.equal(
+		getSiteFlag(progress('retrying'), 'open').detail,
+		'停用失敗：主機端忙碌。將於 2026-12-31 10:00 自動重試'
+	)
+	assert.equal(
+		getSiteFlag(progress('failed'), 'open').detail,
+		'已不再自動重試停用：主機端忙碌。如需停用請手動處理'
+	)
 })
 
 test('查不到目前狀態時寫無法確認，不當成已停用', () => {

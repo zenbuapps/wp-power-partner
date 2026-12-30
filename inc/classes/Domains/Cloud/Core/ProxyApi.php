@@ -10,6 +10,7 @@ use J7\PowerPartner\Domains\Cloud\Services\ConnectionService;
 use J7\PowerPartner\Domains\Cloud\Services\CredentialStore;
 use J7\PowerPartner\Domains\Cloud\Shared\Arr;
 use J7\PowerPartner\Domains\Cloud\Shared\RawResponse;
+use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
 use J7\PowerPartner\Plugin;
 
 /**
@@ -189,6 +190,14 @@ final class ProxyApi {
 			}
 		} else {
 			$response = CloudClient::instance()->request( $method, $upstream, $params, [ 'timeout' => 120 ] );
+		}
+
+		if ( 'v2/toggle-site' === $path && CloudClient::is_success( $response ) ) {
+			// 雲端失敗時可能回 HTTP 200、把 500 寫在 body 的 status
+			$body = Arr::assoc( json_decode( (string) \wp_remote_retrieve_body( $response ), true ) );
+			if ( (int) ( $body['status'] ?? 200 ) < 400 ) {
+				SiteDisabler::on_manual_toggle( (string) ( $params['site_id'] ?? '' ) );
+			}
 		}
 
 		return self::to_rest_response( $response );

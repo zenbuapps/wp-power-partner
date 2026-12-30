@@ -9,6 +9,13 @@ export type TSiteSubscription = {
 
 	/** 寬限期內的預計停用時間 */
 	disable_at: string | null
+
+	/** 停用送出後的進度；沒有未完成的停用時為 null */
+	progress: {
+		step: 'verifying' | 'retrying' | 'failed'
+		reason: string
+		next_at: string | null
+	} | null
 }
 
 /** 網站目前是否還開著；unknown 是查不到或無法判斷，不可當成已停用 */
@@ -27,7 +34,7 @@ export const getWpcdOpenState = (status?: string): TOpenState => {
 }
 
 export type TSiteFlag = {
-	color: 'default' | 'warning' | 'error'
+	color: 'default' | 'processing' | 'warning' | 'error'
 	title: string
 	detail?: string
 }
@@ -47,9 +54,29 @@ export const getSiteFlag = (
 		}
 	}
 
+	const { step, reason, next_at } = site.progress ?? {}
+	if (step === 'verifying') {
+		return {
+			color: 'processing',
+			title: '訂閱已結束，停用中',
+			detail: `${reason ? `${reason}，` : '已送出停用，'}將於 ${next_at} 確認結果`,
+		}
+	}
+
+	const detail =
+		step === 'retrying'
+			? `停用失敗：${reason}。將於 ${next_at} 自動重試`
+			: step === 'failed'
+				? `已不再自動重試停用：${reason}。如需停用請手動處理`
+				: undefined
+
 	return openState === 'unknown'
-		? { color: 'warning', title: '訂閱已結束，無法確認網站是否已停用' }
-		: { color: 'error', title: '訂閱已結束，網站還開著' }
+		? {
+				color: 'warning',
+				title: '訂閱已結束，無法確認網站是否已停用',
+				detail,
+			}
+		: { color: 'error', title: '訂閱已結束，網站還開著', detail }
 }
 
 /** 逐頁抓完整份清單，一次只送一個請求；抓不完就拋錯，不可當成只有這些網站 */

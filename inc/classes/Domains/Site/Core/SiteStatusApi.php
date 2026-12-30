@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace J7\PowerPartner\Domains\Site\Core;
 
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
+use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
+use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
 use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Plugin;
@@ -12,7 +14,7 @@ use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\ShopSubscription;
 
 /**
- * 後台網站列表：網站對應的訂閱是否已結束、預計何時停用（issue #62）
+ * 後台網站列表：網站對應的訂閱是否已結束、預計何時停用、停用失敗的原因（issue #62）
  *
  * 只讀本站資料，不向主機端查詢；網站是否還開著由列表本身的資料判斷。
  */
@@ -60,7 +62,7 @@ final class SiteStatusApi {
 		$site_ids = array_filter( (array) $request->get_param( 'site_ids' ), 'is_scalar' );
 		$result   = [];
 		foreach ( array_slice( array_unique( array_map( 'strval', $site_ids ) ), 0, self::MAX_SITE_IDS ) as $site_id ) {
-			$subscriptions = array_filter( array_map( 'wcs_get_subscription', SubscriptionUtils::find_ids_by_meta( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ) );
+			$subscriptions = self::get_subscriptions( $site_id );
 			if ( '' !== $site_id && $subscriptions ) {
 				$result[ $site_id ] = self::describe( $site_id, $subscriptions );
 			}
@@ -105,9 +107,9 @@ final class SiteStatusApi {
 	}
 
 	/**
-	 * 綁定的訂閱全部已取消或已過期的網站，規則與 LiveBinding 相同：其他狀態（含垃圾桶）都算仍有效
+	 * 綁定的訂閱全部已結束的網站
 	 *
-	 * 一次查完，不逐站查詢。
+	 * 先以一次查詢排除綁著其他狀態的網站，剩下的才逐站走與停用相同的判斷。
 	 *
 	 * @return array<int, string>|null 查詢失敗回 null
 	 */
@@ -119,10 +121,41 @@ final class SiteStatusApi {
 		: [ "{$wpdb->posts} s INNER JOIN {$wpdb->postmeta} m ON m.post_id = s.ID", 's.post_type', 's.post_status' ];
 
 		$sql = "SELECT m.meta_value FROM {$from} WHERE {$type} = 'shop_subscription' AND m.meta_key = %s AND m.meta_value != ''
-			GROUP BY m.meta_value HAVING SUM( CASE WHEN {$status} IN ( 'wc-cancelled', 'wc-expired' ) THEN 0 ELSE 1 END ) = 0";
+			GROUP BY m.meta_value HAVING SUM( CASE WHEN {$status} IN ( 'wc-cancelled', 'wc-expired', 'trash' ) THEN 0 ELSE 1 END ) = 0";
 
 		$site_ids = $wpdb->get_col( $wpdb->prepare( $sql, SiteSync::LINKED_SITE_IDS_META_KEY ) ); // phpcs:ignore WordPress.DB
-		return '' === $wpdb->last_error ? array_map( 'strval', $site_ids ) : null;
+		if ( '' !== $wpdb->last_error ) {
+			return null;
+		}
+		return array_values( array_filter( array_map( 'strval', $site_ids ), static fn( string $id ): bool => self::is_ended( $id, self::get_subscriptions( $id ) ) ) );
+	}
+
+	/**
+	 * 綁定這個網站的訂閱
+	 *
+	 * @param string $site_id 網站 id
+	 * @return array<\WC_Subscription>
+	 */
+	private static function get_subscriptions( string $site_id ): array {
+		return array_filter( array_map( 'wcs_get_subscription', LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [] ) );
+	}
+
+	/**
+	 * 訂閱是否都已結束，與停用前的確認走同一個判斷
+	 *
+	 * 同一張訂單還有其他有效訂閱、網站可能屬於那一筆，或無法判斷時都不算結束，免得經銷商照著標示停錯。
+	 *
+	 * @param string                  $site_id       網站 id
+	 * @param array<\WC_Subscription> $subscriptions 綁定這個網站的訂閱
+	 * @return bool
+	 */
+	private static function is_ended( string $site_id, array $subscriptions ): bool {
+		foreach ( $subscriptions as $subscription ) {
+			if ( ! LiveBinding::is_ended( $subscription ) || null !== SiteOwnership::get_keep_reason( $subscription, $site_id ) ) {
+				return false;
+			}
+		}
+		return [] !== $subscriptions;
 	}
 
 	/**
@@ -130,12 +163,12 @@ final class SiteStatusApi {
 	 *
 	 * @param string                  $site_id       網站 id
 	 * @param array<\WC_Subscription> $subscriptions 綁定這個網站的訂閱
-	 * @return array{subscriptions: array<int, array{id: int, status: string, customer: string}>, ended: bool, disable_at: string|null}
+	 * @return array{subscriptions: array<int, array{id: int, status: string, customer: string}>, ended: bool, disable_at: string|null, progress: array{step: string, reason: string, next_at: string|null}|null}
 	 */
 	private static function describe( string $site_id, array $subscriptions ): array {
-		// 與停用前的確認走同一個判斷：綁著任何有效訂閱、或無法判斷時都不算結束
-		$ended      = [] === LiveBinding::find_others( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id, 0 );
+		$ended      = self::is_ended( $site_id, $subscriptions );
 		$disable_at = [];
+		$progress   = null;
 		$rows       = [];
 
 		foreach ( $subscriptions as $subscription ) {
@@ -151,12 +184,21 @@ final class SiteStatusApi {
 			if ( is_int( $scheduled ) ) {
 				$disable_at[] = $scheduled;
 			}
+			$state = SiteDisabler::get_state( $subscription, $site_id );
+			if ( $state && SiteDisabler::STEP_DONE !== $state['step'] ) {
+				$progress ??= $state;
+			}
 		}
 
 		return [
 			'subscriptions' => $rows,
 			'ended'         => $ended,
 			'disable_at'    => $disable_at ? self::format( min( $disable_at ) ) : null,
+			'progress'      => $progress ? [
+				'step'    => $progress['step'],
+				'reason'  => $progress['reason'],
+				'next_at' => $progress['next_at'] ? self::format( $progress['next_at'] ) : null,
+			] : null,
 		];
 	}
 

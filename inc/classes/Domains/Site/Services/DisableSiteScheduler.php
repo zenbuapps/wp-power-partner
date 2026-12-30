@@ -6,12 +6,10 @@ namespace J7\PowerPartner\Domains\Site\Services;
 
 use J7\PowerPartner\Plugin;
 use J7\Powerhouse\Domains\AsSchedulerHandler\Shared\Base;
-use J7\PowerPartner\Api\Fetch;
 use J7\PowerPartner\ShopSubscription;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
-use J7\PowerPartner\Api\FetchPowerCloud;
 
 /**
  * 排程禁用網站
@@ -71,145 +69,86 @@ final class DisableSiteScheduler extends Base {
 			return;
 		}
 
-		$linked_site_ids = ShopSubscription::get_linked_site_ids( $subscription_id );
-		$order_id        = $subscription->get_parent_id();
+		self::note_unlinked_sites( $subscription );
 
-		// 從訂閱的父訂單獲取產品資訊，取得 host_type
-		$parent_order = $subscription->get_parent();
-		if ( ! $parent_order instanceof \WC_Order ) {
-			Plugin::logger( "訂閱 #{$subscription_id} 找不到父訂單", 'error' );
-			return;
+		$sites = self::get_sites( $subscription );
+		foreach ( $sites as $site_id => $host_type ) {
+			SiteDisabler::disable( $subscription, (string) $site_id, $host_type );
 		}
 
-		$current_user_id = $parent_order->get_customer_id();
-		self::note_unlinked_sites( $subscription, $parent_order );
-
-		/** @var array<int|string, mixed>|null $sites_to_disable 每次執行只判斷一次，避免多商品訂單重複寫備註 */
-		$sites_to_disable = null;
-
-		$items = $parent_order->get_items();
-		foreach ( $items as $item ) {
-			/** @var \WC_Order_Item_Product $item */
-			$product_id = $item->get_variation_id() ?: $item->get_product_id();
-			$product    = \wc_get_product( $product_id );
-
-			if ( ! $product || ! \in_array( $product->get_type(), [ 'subscription', 'subscription_variation' ], true ) ) {
-				continue;
-			}
-
-			// 產品 host_type 欄位（migration 前的舊產品可能為空）
-			$product_host_type = (string) \get_post_meta( $product_id, LinkedSites::HOST_TYPE_FIELD_NAME, true );
-
-			// 有 pp_linked_site_ids：逐站依實際架構停用
-			// 架構由 LinkedSites::resolve_host_type 判斷（明確 host_type 優先，空值時以 id 格式推斷：數字=WPCD、其餘=PowerCloud）
-			// 不再「空值一律 powercloud」，避免把舊 WPCD 站（數字 id）誤導去 PowerCloud API 而靜默失敗（issue #18）
-			if (!empty($linked_site_ids)) {
-				// 仍綁在其他有效訂閱上的網站正在使用中，不可停用
-				$sites_to_disable ??= array_filter( $linked_site_ids, static fn( $site_id ): bool => '' !== (string) $site_id && ! self::keep_if_in_use( $subscription, (string) $site_id ) );
-				foreach ($sites_to_disable as $site_id) {
-					$site_id   = (string) $site_id;
-					$host_type = LinkedSites::resolve_host_type($product_host_type, $site_id);
-
-					if (LinkedSites::WPCD_HOST_TYPE === $host_type) {
-						// WPCD 舊架構（cloud.luke.cafe）
-						$reason  = "停用網站，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，網站ID: {$site_id}";
-						$success = Fetch::disable_site($site_id, $reason);
-						$note    = $success
-							? "已停用網站，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，網站ID: {$site_id}"
-							: "停用網站失敗，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，網站ID: {$site_id}，請檢查 WPCD API 與 partner_id 設定";
-					} else {
-						// PowerCloud 新架構（api.wpsite.pro）
-						$success = FetchPowerCloud::disable_site((string) $current_user_id, $site_id);
-						$note    = $success
-							? "已停用網站，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，websiteId: {$site_id}"
-							: "停用網站失敗，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，websiteId: {$site_id}，請檢查 PowerCloud API";
-					}
-
-					$subscription->add_order_note($note);
-					$subscription->save();
-					Plugin::logger($note, $success ? 'info' : 'error');
-				}
-				continue;
-			}
-
-			// 綁定是被明確解除的：原始開站紀錄裡的網站已經不歸這筆訂閱管
-			if ( $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
-				return;
-			}
-
-			// Fallback: 無 pp_linked_site_ids 時，從 order item meta 提取 PowerCloud websiteId（相容舊資料）
-			$website_id = null;
-			$order_item = $item->get_meta(SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY);
-
-			if (is_string($order_item) && !empty($order_item)) {
-				$responses = json_decode($order_item, true);
-				if (is_array($responses) && !empty($responses)) {
-					$first_response = $responses[0];
-					if (is_array($first_response) && isset($first_response['data']) && is_array($first_response['data']) && isset($first_response['data']['websiteId'])) {
-						$website_id = (string) $first_response['data']['websiteId'];
-					}
-				}
-			}
-
-			if (empty($website_id)) {
-				Plugin::logger(
-					"訂閱 #{$subscription_id} 的訂單項目 #{$item->get_id()} 找不到 websiteId",
-					'error',
-					[
-						'order_item' => $order_item,
-						'item_id'    => $item->get_id(),
-					]
-				);
-				continue;
-			}
-
-			if ( self::keep_if_in_use( $subscription, $website_id ) ) {
-				continue;
-			}
-
-			$success = FetchPowerCloud::disable_site((string) $current_user_id, $website_id);
-			if ($success) {
-				$note = "已停用網站，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，websiteId: {$website_id}";
-			} else {
-				$note = "停用網站失敗，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，websiteId: {$website_id}，請檢查 PowerCloud API";
-			}
-			$subscription->add_order_note($note);
-			$subscription->save();
-			Plugin::logger($note, $success ? 'info' : 'error');
-			continue;
+		if ( $sites || $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
+			return;
+		}
+		if ( ! $subscription->get_parent() instanceof \WC_Order ) {
+			$subscription->add_order_note( '未停用網站：找不到上層訂單，此訂閱也沒有綁定網站，無法確定是哪個網站，如需停用請手動處理' );
+		} elseif ( $subscription->get_meta( ShopSubscription::IS_POWER_PARTNER_SUBSCRIPTION ) ) {
+			$subscription->add_order_note( '未停用網站：此訂閱沒有綁定網站，也沒有開站紀錄，無法確定是哪個網站，如需停用請手動處理' );
 		}
 	}
 
 	/**
-	 * 網站可能仍有付費中的訂閱在使用時保留，並寫入訂單備註（規則見 SiteOwnership::get_keep_reason()）
+	 * 這筆訂閱的網站，每個網站只出現一次；停用與恢復共用，才不會停了卻沒有重新啟用
 	 *
-	 * @param \WC_Subscription $subscription 要停用網站的訂閱
-	 * @param string           $site_id      網站 id
-	 * @return bool 是否保留
+	 * 商品已刪除、改成其他類型、或沒有父訂單時照樣處理：網站歸誰看綁定，與這些無關（issue #62）。
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @return array<int|string, string> 網站 id => 架構
 	 */
-	private static function keep_if_in_use( \WC_Subscription $subscription, string $site_id ): bool {
-		$reason = SiteOwnership::get_keep_reason( $subscription, $site_id );
-		if ( null === $reason ) {
-			return false;
+	public static function get_sites( \WC_Subscription $subscription ): array {
+		$sites        = [];
+		$parent_order = $subscription->get_parent();
+		$items        = $parent_order instanceof \WC_Order ? SiteOwnership::get_line_items( $parent_order ) : [];
+		$linked_site_ids = array_filter( ShopSubscription::get_linked_site_ids( $subscription->get_id() ) );
+
+		if ( $linked_site_ids ) {
+			// 產品 host_type 欄位（migration 前的舊產品、已刪除的商品為空）
+			$product_host_type = '';
+			foreach ( $items as $item ) {
+				$product_host_type = $product_host_type ?: (string) \get_post_meta( $item->get_variation_id() ?: $item->get_product_id(), LinkedSites::HOST_TYPE_FIELD_NAME, true );
+			}
+			// 架構逐站由 LinkedSites::resolve_host_type 判斷（數字=WPCD；其餘看明確 host_type，空值=PowerCloud）
+			// 不可「空值一律 powercloud」，否則舊 WPCD 站（數字 id）會被導去 PowerCloud API 而靜默失敗（issue #18）
+			foreach ( $linked_site_ids as $site_id ) {
+				$sites[ (string) $site_id ] = LinkedSites::resolve_host_type( $product_host_type, (string) $site_id );
+			}
+			return $sites;
 		}
 
-		$note = "保留網站，未停用：{$site_id}（{$reason}）";
-		$subscription->add_order_note( $note );
-		Plugin::logger( $note, 'info', [ 'subscription_id' => $subscription->get_id() ] );
-		return true;
+		// 綁定是被明確解除的：原始開站紀錄裡的網站已經不歸這筆訂閱管
+		if ( $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
+			return [];
+		}
+
+		// Fallback: 無 pp_linked_site_ids 時，從 order item meta 提取 PowerCloud websiteId（相容舊資料）
+		foreach ( $items as $item ) {
+			$website_id = SiteOwnership::get_recorded_site_id( $item );
+			if ( '' !== $website_id ) {
+				$sites[ $website_id ] = LinkedSites::DEFAULT_HOST_TYPE;
+				continue;
+			}
+			Plugin::logger(
+				"訂閱 #{$subscription->get_id()} 的訂單項目 #{$item->get_id()} 找不到 websiteId",
+				'error',
+				[
+					'order_item' => $item->get_meta( SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY ),
+					'item_id'    => $item->get_id(),
+				]
+			);
+		}
+		return $sites;
 	}
 
 	/**
 	 * 曾經解除綁定、現在沒有綁在任何訂閱的網站不會自動停用，在備註列出 id 供手動處理
 	 *
 	 * @param \WC_Subscription $subscription 訂閱
-	 * @param \WC_Order        $parent_order 父訂單
 	 * @return void
 	 */
-	private static function note_unlinked_sites( \WC_Subscription $subscription, \WC_Order $parent_order ): void {
+	private static function note_unlinked_sites( \WC_Subscription $subscription ): void {
+		$parent_order = $subscription->get_parent();
 		$is_cleared = (bool) $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY );
 		$site_ids   = ShopSubscription::get_unlinked_site_ids( $subscription );
-		if ( $is_cleared ) {
+		if ( $is_cleared && $parent_order instanceof \WC_Order ) {
 			// 解除綁定時還沒有逐站紀錄的訂閱，從原始開站紀錄補上
 			$site_ids = [ ...$site_ids, ...array_map( [ SiteOwnership::class, 'get_recorded_site_id' ], SiteOwnership::get_line_items( $parent_order ) ) ];
 		}

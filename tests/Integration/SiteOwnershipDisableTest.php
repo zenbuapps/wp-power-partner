@@ -13,6 +13,7 @@ use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Api\PowerCloudApiKey;
 use J7\PowerPartner\Domains\LC\Services\ExpireHandler;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
+use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
 use J7\PowerPartner\Product\DataTabs\LinkedLC;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
@@ -449,6 +450,8 @@ class SiteOwnershipDisableTest extends TestCase {
 
 		foreach ( [ 'on-hold', 'active', 'pending-cancel' ] as $status ) {
 			$this->set_status( $b, $status );
+			// 停用成功過就不會再停（issue #62），每種狀態都當成新的一輪
+			SiteDisabler::cancel( \wcs_get_subscription( $a ) );
 			$this->requests = [];
 			DisableSiteScheduler::action_callback( [ 'subscription_id' => $a ] );
 			$this->assertNotContains( 'stop ' . self::Y, $this->requests, $status );
