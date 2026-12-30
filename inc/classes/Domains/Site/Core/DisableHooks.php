@@ -8,6 +8,8 @@ use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 use J7\PowerPartner\Api\Fetch;
 use J7\PowerPartner\Api\FetchPowerCloud;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
+use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
+use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Plugin;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
@@ -133,6 +135,12 @@ final class DisableHooks {
 				continue;
 			}
 
+			// 綁定是被明確解除的：原始開站紀錄裡的網站已經不歸這筆訂閱管（與停用一致）
+			if ( $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
+				$subscription->add_order_note( '未重新啟用網站：此訂閱的網站綁定已解除' );
+				return;
+			}
+
 			// Fallback: 無 pp_linked_site_ids 時，從 order item meta 提取 PowerCloud websiteId（相容舊資料）
 			$website_id = null;
 			$order_item = $item->get_meta(SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY);
@@ -159,6 +167,12 @@ final class DisableHooks {
 				continue;
 			}
 
+			$new_owner_id = self::get_new_owner_id( $subscription, $parent_order, $website_id );
+			if ( $new_owner_id ) {
+				$subscription->add_order_note( "未重新啟用網站：{$website_id}（屬於訂閱 #{$new_owner_id}）" );
+				continue;
+			}
+
 			$success = FetchPowerCloud::enable_site((string) $current_user_id, $website_id);
 			if (!$success) {
 				$subscription->add_order_note("重新啟用網站失敗，websiteId: {$website_id}，請檢查 PowerCloud API");
@@ -174,5 +188,29 @@ final class DisableHooks {
 			);
 			continue;
 		}
+	}
+
+	/**
+	 * 原始開站紀錄裡的網站，現在明確屬於哪一筆其他訂閱
+	 *
+	 * 無法確定時回 null、照常啟用：啟用錯不傷客戶，漏啟用會讓付費客戶的網站停著。
+	 *
+	 * @param \WC_Subscription $subscription 恢復的訂閱
+	 * @param \WC_Order        $parent_order 父訂單
+	 * @param string           $site_id      網站 id
+	 * @return int|null
+	 */
+	private static function get_new_owner_id( \WC_Subscription $subscription, \WC_Order $parent_order, string $site_id ): int|null {
+		$sibling_ids = LiveBinding::find_sibling_ids( $subscription ) ?? [];
+		$bound_ids   = LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [];
+
+		// 舊版把同一張訂單的網站都綁在第一筆訂閱，綁在同訂單的訂閱不代表改綁
+		$rebound_ids = array_values( array_diff( $bound_ids, $sibling_ids, [ $subscription->get_id() ] ) );
+		if ( $rebound_ids ) {
+			return $rebound_ids[0];
+		}
+
+		$owner_id = SiteOwnership::get_site_owner_id( $parent_order, $site_id, [ $subscription->get_id(), ...$sibling_ids ] );
+		return $owner_id === $subscription->get_id() ? null : $owner_id;
 	}
 }

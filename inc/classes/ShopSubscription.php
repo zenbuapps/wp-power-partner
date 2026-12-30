@@ -53,6 +53,9 @@ final class ShopSubscription {
 	 */
 	const LINKED_SITES_CLEARED_META_KEY = 'pp_linked_site_ids_cleared';
 
+	/** 曾經綁定、後來解除的網站 id，一個一筆；再次綁定時移除。只用來在備註提醒需要手動停用的網站 */
+	const UNLINKED_SITE_IDS_META_KEY = 'pp_unlinked_site_ids';
+
 	/** Constructor */
 	public function __construct() {
 
@@ -146,6 +149,24 @@ final class ShopSubscription {
 	}
 
 	/**
+	 * 曾經綁定、後來解除的網站 id
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @return array<int, string>
+	 */
+	public static function get_unlinked_site_ids( \WC_Subscription $subscription ): array {
+		$meta_data = $subscription->get_meta( self::UNLINKED_SITE_IDS_META_KEY, false );
+		$site_ids  = [];
+		foreach ( is_array( $meta_data ) ? $meta_data : [] as $meta ) {
+			$value = $meta instanceof \WC_Meta_Data ? $meta->__get( 'value' ) : null;
+			if ( is_scalar( $value ) ) {
+				$site_ids[] = (string) $value;
+			}
+		}
+		return $site_ids;
+	}
+
+	/**
 	 * Update linked site ids
 	 * 更新訂單網站的 site id
 	 *
@@ -173,6 +194,14 @@ final class ShopSubscription {
 		// 添加新的 meta（每個 site_id 一筆）
 		foreach ( $linked_site_ids as $site_id ) {
 			$subscription->add_meta_data( SiteSync::LINKED_SITE_IDS_META_KEY, (string) $site_id, false );
+		}
+
+		$to_string         = static fn( $id ): string => is_scalar( $id ) ? (string) $id : '';
+		$unlinked_site_ids = [ ...self::get_unlinked_site_ids( $subscription ), ...array_map( $to_string, array_values( $old_linked_site_ids ) ) ];
+		$unlinked_site_ids = array_diff( array_unique( $unlinked_site_ids ), array_map( $to_string, $linked_site_ids ), [ '' ] );
+		$subscription->delete_meta_data( self::UNLINKED_SITE_IDS_META_KEY );
+		foreach ( $unlinked_site_ids as $site_id ) {
+			$subscription->add_meta_data( self::UNLINKED_SITE_IDS_META_KEY, $site_id );
 		}
 
 		if ( $linked_site_ids ) {
