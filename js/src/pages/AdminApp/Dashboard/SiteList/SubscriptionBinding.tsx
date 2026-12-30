@@ -81,11 +81,21 @@ export const SubscriptionBinding = ({
 
 	// Bind mutation
 	const { mutate: bindSubscription, isPending: isBindPending } = useMutation({
-		mutationFn: (params: {
+		mutationFn: async (params: {
 			subscription_id: string
 			site_id: string
-			linked_site_ids: string[]
-		}) => axios.post(`/${kebab}/change-subscription`, params),
+		}) => {
+			// 列表只知道這一站：用 append 讓 PHP 保留訂閱原本已綁的其他站
+			const response = await axios.post<{ status: number; message: string }>(
+				`/${kebab}/change-subscription`,
+				{ ...params, mode: 'append' },
+			)
+			// 業務錯誤也是 HTTP 200，成敗看 body 的 status
+			if (response.data?.status !== 200) {
+				throw new Error(response.data?.message)
+			}
+			return response
+		},
 		onSuccess: () => {
 			message.success('綁定成功')
 			setIsBinding(false)
@@ -128,7 +138,6 @@ export const SubscriptionBinding = ({
 		bindSubscription({
 			subscription_id: selectedSubscriptionId,
 			site_id: websiteId,
-			linked_site_ids: [websiteId],
 		})
 	}
 

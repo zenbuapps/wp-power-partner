@@ -513,6 +513,9 @@ final class Main
 	 * Post change subscription callback
 	 * 將網站綁定到指定的訂閱(還有上層訂單)上
 	 *
+	 * linked_site_ids 是「完整清單」，會取代訂閱原本綁定的網站（「變更客戶」視窗列出全部網站供增減）。
+	 * 帶 mode=append 時只加入 site_id、保留原本已綁的網站，忽略 linked_site_ids（issue #60）。
+	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response
 	 */
@@ -539,6 +542,18 @@ final class Main
 					[
 						'status'  => 500,
 						'message' => 'subscription has no parent order',
+					]
+				);
+			}
+
+			if ('append' === ($body_params['mode'] ?? '')) {
+				$site_id    = is_scalar($site_id) ? (string) $site_id : '';
+				$is_success = '' !== $site_id && ShopSubscription::append_linked_site_id($subscription->get_id(), $site_id);
+
+				return \rest_ensure_response(
+					[
+						'status'  => $is_success ? 200 : 500,
+						'message' => $is_success ? "bind site {$site_id} to subscription {$subscription->get_id()} success" : 'bind site fail',
 					]
 				);
 			}

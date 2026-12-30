@@ -257,6 +257,45 @@ final class ShopSubscription {
 	}
 
 	/**
+	 * 把一個網站綁到指定的訂閱，保留該訂閱原本已綁的網站（issue #60）
+	 *
+	 * 一個網站只屬於一張訂閱，所以會從其他訂閱移除；其他訂閱的其他網站不受影響。
+	 * 先綁新訂閱、再從舊訂閱移除：中途失敗時網站不會變成不屬於任何訂閱（訂閱到期也不會停用）。
+	 *
+	 * @param int    $subscription_id 訂閱 id
+	 * @param string $site_id         網站 id
+	 * @return bool 綁定完成（含原本就已綁定）
+	 */
+	public static function append_linked_site_id( int $subscription_id, string $site_id ): bool {
+		try {
+			$linked_site_ids = array_values( self::get_linked_site_ids( $subscription_id ) );
+			if ( ! in_array( $site_id, $linked_site_ids, true ) ) {
+				self::update_linked_site_ids( $subscription_id, [ ...$linked_site_ids, $site_id ] );
+			}
+
+			foreach ( self::find_subscription_ids_by_site_id( $site_id ) as $other_id ) {
+				if ( $other_id === $subscription_id ) {
+					continue;
+				}
+				$other_site_ids = array_values( self::get_linked_site_ids( $other_id ) );
+				self::update_linked_site_ids( $other_id, array_values( array_filter( $other_site_ids, static fn( $id ): bool => $id !== $site_id ) ) );
+			}
+
+			return in_array( $site_id, self::get_linked_site_ids( $subscription_id ), true );
+		} catch ( \Throwable $th ) {
+			Plugin::logger(
+				"append_linked_site_id error: {$th->getMessage()}",
+				'error',
+				[
+					'subscription_id' => $subscription_id,
+					'site_id'         => $site_id,
+				]
+			);
+			return false;
+		}
+	}
+
+	/**
 	 * 找出綁定了指定網站的訂閱
 	 *
 	 * @param mixed $site_id 網站 id
