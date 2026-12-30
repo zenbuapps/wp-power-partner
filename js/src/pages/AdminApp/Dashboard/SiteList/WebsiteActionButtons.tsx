@@ -9,10 +9,16 @@ import {
 import { Button, Dropdown, Modal, Popconfirm, Tooltip } from 'antd'
 import type { MenuProps } from 'antd'
 import { Link } from 'react-router'
+import {
+	StopSiteDescription,
+	TSiteSubscription,
+} from '@/components/SiteSubscription'
 import type { IWebsite } from './types'
 
 interface WebsiteActionButtonsProps {
 	record: IWebsite
+	siteSubscription?: TSiteSubscription
+	isSubscriptionReady: boolean
 	onStart: (id: string) => void
 	onStop: (id: string) => void
 	onDelete: (id: string) => void
@@ -44,6 +50,8 @@ const getDomain = (website: IWebsite): string => {
 
 const WebsiteActionButtons = ({
 	record,
+	siteSubscription,
+	isSubscriptionReady,
 	onStart,
 	onStop,
 	onDelete,
@@ -137,7 +145,14 @@ const WebsiteActionButtons = ({
 			{isRunning && (
 				<Popconfirm
 					title="確認停止站台"
-					description={`確定要停止站台 ${domain} 嗎？`}
+					description={
+						<StopSiteDescription
+							domain={domain}
+							customer={record.adminEmail}
+							site={siteSubscription}
+							isReady={isSubscriptionReady}
+						/>
+					}
 					onConfirm={() => onStop(record.id)}
 					okText="確認停止"
 					cancelText="取消"

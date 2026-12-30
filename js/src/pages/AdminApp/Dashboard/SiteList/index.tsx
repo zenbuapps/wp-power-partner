@@ -11,6 +11,7 @@ import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import {
 	Alert,
 	Button,
+	Checkbox,
 	Form,
 	Input,
 	InputNumber,
@@ -52,6 +53,16 @@ import {
 	useDomainChanges,
 	useDomainCheck,
 } from '@/components/DomainChange'
+import {
+	fetchAllPages,
+	fetchEndedSiteIds,
+	getPowercloudOpenState,
+	isWpcdSiteId,
+	MissingSitesNote,
+	pickEndedSites,
+	SiteSubscriptionFlag,
+	useSiteSubscriptions,
+} from '@/components/SiteSubscription'
 import ContentCard from '@/components/ContentCard'
 import { globalLoadingAtom, identityAtom } from '@/pages/AdminApp/Atom/atom'
 import WebsiteActionButtons from './WebsiteActionButtons'
@@ -64,6 +75,7 @@ import {
 	WebsiteFilters,
 } from './websiteQuery'
 import type { IWebsite, IWebsiteResponse } from './types'
+import { useEndedApps } from './hooks/useEndedApps'
 import { useSubscriptionApps } from './hooks/useSubscriptionApps'
 import { getErrorMessage } from '@/utils'
 import { SubscriptionBinding } from './SubscriptionBinding'
@@ -176,6 +188,9 @@ const getDomain = (website: IWebsite): string => {
 	)
 }
 
+/** 抓完整份清單時每頁的筆數，與 PHP 端相同 */
+const ALL_PAGES_LIMIT = 250
+
 const PowercloudContent = () => {
 	const setTab = useSetAtom(setTabAtom)
 
@@ -201,14 +216,39 @@ const PowercloudContent = () => {
 	} = useQuery({
 		queryKey: [
 			'powercloud-websites',
-			pagination.page,
-			pagination.limit,
+			filters.endedOnly ? null : pagination,
 			filters,
 		],
-		queryFn: () =>
-			queryWebsites(filters, pagination, (params) =>
-				powerCloudInstance.get<IWebsiteResponse>('/websites', { params })
-			),
+		queryFn: async (): Promise<{
+			rows: IWebsite[]
+			total: number
+			missing: number
+		}> => {
+			const getPage = async (page: { page: number; limit: number }) => {
+				const { data: body } = await queryWebsites(filters, page, (params) =>
+					powerCloudInstance.get<IWebsiteResponse>('/websites', { params })
+				)
+				return { rows: body?.data ?? [], total: body?.total ?? 0 }
+			}
+			if (!filters.endedOnly)
+				return { ...(await getPage(pagination)), missing: 0 }
+
+			// 主機端不知道訂閱狀態，只能抓完整份清單再比對
+			const endedIds = (await fetchEndedSiteIds()).filter(
+				(id) => !isWpcdSiteId(id)
+			)
+			const all = endedIds.length
+				? await fetchAllPages((page) =>
+						getPage({ page, limit: ALL_PAGES_LIMIT })
+					)
+				: []
+			const { rows, missing } = pickEndedSites(all, endedIds, (site) => ({
+				id: site.id,
+				openState: getPowercloudOpenState(site.status),
+			}))
+			const isNarrowed = !!filters.keyword || !!filters.status
+			return { rows, total: rows.length, missing: isNarrowed ? 0 : missing }
+		},
 		// 換頁或換條件時先留著原本的列表，搜尋框才不會跟著整頁載入畫面消失
 		placeholderData: keepPreviousData,
 		// 400 是條件不被接受，重試結果一樣
@@ -241,8 +281,14 @@ const PowercloudContent = () => {
 		},
 	})
 
-	const websites = data?.data?.data || []
-	const total = data?.data?.total || 0
+	const rows = data?.rows ?? []
+	const total = data?.total ?? 0
+	const websites = filters.endedOnly
+		? rows.slice(
+				(pagination.page - 1) * pagination.limit,
+				pagination.page * pagination.limit
+			)
+		: rows
 
 	const toChangeTarget = (website: IWebsite) => ({
 		id: website.id,
@@ -276,6 +322,11 @@ const PowercloudContent = () => {
 		subscriptionMap,
 		refetch: refetchApps,
 	} = useSubscriptionApps({ websiteIds })
+	const {
+		siteSubscriptions,
+		isReady: isSubscriptionReady,
+		refetch: refetchSiteSubscriptions,
+	} = useSiteSubscriptions(websiteIds)
 
 	const handleDelete = (id: string) => {
 		deleteWebsite(id)
@@ -384,6 +435,10 @@ const PowercloudContent = () => {
 								style={{ fontSize: 10 }}
 							/>
 						</div>
+						<SiteSubscriptionFlag
+							site={siteSubscriptions[record.id]}
+							openState={getPowercloudOpenState(record.status)}
+						/>
 						<DomainChangeStatus
 							state={domainChanges.states[record.id]}
 							onDismiss={() => handleDismissDomainChange(record)}
@@ -515,7 +570,10 @@ const PowercloudContent = () => {
 					<SubscriptionBinding
 						websiteId={record.id}
 						subscriptionIds={subscriptionIds}
-						onBindingChange={() => refetchApps()}
+						onBindingChange={() => {
+							refetchApps()
+							refetchSiteSubscriptions()
+						}}
 					/>
 				)
 			},
@@ -546,6 +604,8 @@ const PowercloudContent = () => {
 			render: (_, record) => (
 				<WebsiteActionButtons
 					record={record}
+					siteSubscription={siteSubscriptions[record.id]}
+					isSubscriptionReady={isSubscriptionReady}
 					onStart={handleStart}
 					onStop={handleStop}
 					onDelete={handleDelete}
@@ -614,12 +674,16 @@ const PowercloudContent = () => {
 							alignItems: 'center',
 						}}
 					>
-						<Text type="secondary">共 {total || 0} 個網站</Text>
+						<div>
+							<Text type="secondary">共 {total || 0} 個網站</Text>
+							<MissingSitesNote count={data?.missing ?? 0} />
+						</div>
 						<Button
 							icon={<ReloadOutlined spin={isFetching} />}
 							onClick={() => {
 								refetch()
 								refetchApps()
+								refetchSiteSubscriptions()
 							}}
 							loading={isFetching}
 						>
@@ -752,7 +816,10 @@ const WPCD = () => {
 
 	const user_id = identity.data?.user_id || ''
 
-	const { tableProps } = useTable({
+	const [endedOnly, setEndedOnly] = useState(false)
+	const ended = useEndedApps({ user_id, enabled: endedOnly })
+
+	const { tableProps: allTableProps } = useTable({
 		resource: 'apps',
 		defaultParams: {
 			user_id,
@@ -765,6 +832,8 @@ const WPCD = () => {
 			gcTime: 1000 * 60 * 60 * 24,
 		},
 	})
+
+	const tableProps = endedOnly ? ended.tableProps : allTableProps
 
 	// 取得所有網站的 customer 資料
 
@@ -785,11 +854,28 @@ const WPCD = () => {
 	}, [tableProps?.loading])
 
 	return (
-		<SiteListTable
-			tableProps={tableProps}
-			customerResult={customerResult}
-			isAdmin
-		/>
+		<div className="space-y-4">
+			<Checkbox
+				checked={endedOnly}
+				onChange={(event) => setEndedOnly(event.target.checked)}
+			>
+				只看訂閱已結束、網站還開著
+			</Checkbox>
+			{endedOnly && ended.isError && (
+				<Alert
+					message="載入網站列表失敗"
+					description="目前無法確認哪些網站還開著，請稍後再試"
+					type="error"
+					showIcon
+				/>
+			)}
+			{endedOnly && <MissingSitesNote count={ended.missing} />}
+			<SiteListTable
+				tableProps={tableProps}
+				customerResult={customerResult}
+				isAdmin
+			/>
+		</div>
 	)
 }
 

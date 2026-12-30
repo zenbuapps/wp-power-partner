@@ -1,0 +1,89 @@
+/**
+ * 網站列表的「訂閱已結束」標示與篩選（issue #62）。執行：pnpm test:js
+ */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+import { buildSync } from 'esbuild'
+
+const { outputFiles } = buildSync({
+	entryPoints: ['js/src/components/SiteSubscription/siteSubscription.ts'],
+	format: 'esm',
+	write: false,
+})
+const {
+	fetchAllPages,
+	getPowercloudOpenState,
+	getSiteFlag,
+	getWpcdOpenState,
+	isWpcdSiteId,
+	pickEndedSites,
+} = await import(
+	`data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`
+)
+
+const site = (extra = {}) => ({
+	subscriptions: [{ id: 1, status: '已取消', customer: '客戶' }],
+	ended: true,
+	disable_at: null,
+	...extra,
+})
+test('只標示訂閱已結束、而且沒有停用的網站', () => {
+	assert.equal(getSiteFlag(undefined, 'open'), null)
+	assert.equal(getSiteFlag(site({ ended: false }), 'open'), null)
+	assert.equal(getSiteFlag(site(), 'closed'), null)
+	assert.equal(getSiteFlag(site(), 'open').title, '訂閱已結束，網站還開著')
+})
+
+test('寬限期內只寫預計停用日期，不當成異常', () => {
+	const flag = getSiteFlag(site({ disable_at: '2027-01-06 10:00' }), 'open')
+	assert.deepEqual(flag, {
+		color: 'default',
+		title: '訂閱已結束',
+		detail: '預計 2027-01-06 10:00 停用網站',
+	})
+})
+
+test('查不到目前狀態時寫無法確認，不當成已停用', () => {
+	assert.equal(getPowercloudOpenState(undefined), 'unknown')
+	assert.equal(getPowercloudOpenState('error'), 'unknown')
+	assert.equal(getPowercloudOpenState('running'), 'open')
+	assert.equal(getPowercloudOpenState('stopped'), 'closed')
+	assert.equal(getWpcdOpenState('off'), 'closed')
+	assert.equal(getWpcdOpenState(undefined), 'open')
+	assert.equal(getWpcdOpenState('broken'), 'unknown')
+	assert.match(getSiteFlag(site(), 'unknown').title, /無法確認/)
+})
+
+test('篩選：只留還開著或無法確認的，清單裡沒有的另外計數', () => {
+	const sites = [
+		{ id: 'a', openState: 'open' },
+		{ id: 'b', openState: 'closed' },
+		{ id: 'c', openState: 'unknown' },
+		{ id: 'd', openState: 'open' },
+	]
+	const { rows, missing } = pickEndedSites(
+		sites,
+		['a', 'b', 'c', 'gone'],
+		(row) => row
+	)
+	assert.deepEqual(
+		rows.map(({ id }) => id),
+		['a', 'c']
+	)
+	assert.equal(missing, 1)
+	assert.equal(isWpcdSiteId('5001'), true)
+	assert.equal(isWpcdSiteId('aaaaaaaa-0000'), false)
+})
+
+test('逐頁抓完；抓不完時拋錯，不當成只有這些', async () => {
+	const pages = [[1, 2], [3]]
+	assert.deepEqual(
+		await fetchAllPages(async (page) => ({ rows: pages[page - 1], total: 3 })),
+		[1, 2, 3]
+	)
+	await assert.rejects(
+		fetchAllPages(async (page) => ({ rows: page === 1 ? [1] : [], total: 3 }))
+	)
+	assert.deepEqual(await fetchAllPages(async () => ({ rows: [], total: 0 })), [])
+})

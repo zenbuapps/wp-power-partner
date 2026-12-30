@@ -4,9 +4,16 @@
 export type WebsiteFilters = {
 	keyword: string
 	status: string
+
+	/** 只看訂閱已結束、網站還開著的站（issue #62） */
+	endedOnly: boolean
 }
 
-export const EMPTY_FILTERS: WebsiteFilters = { keyword: '', status: '' }
+export const EMPTY_FILTERS: WebsiteFilters = {
+	keyword: '',
+	status: '',
+	endedOnly: false,
+}
 
 /**
  * 主機端目前的網站關鍵字參數名是拼錯的 webisteKeyword，而且收到不認得的參數會回 400
@@ -27,8 +34,8 @@ export const normalizeKeyword = (input: string): string => {
 /** 有 @ 就是找客戶 Email，否則找網址 */
 const isEmailKeyword = (keyword: string) => keyword.includes('@')
 
-export const hasFilters = ({ keyword, status }: WebsiteFilters) =>
-	!!keyword || !!status
+export const hasFilters = ({ keyword, status, endedOnly }: WebsiteFilters) =>
+	!!keyword || !!status || endedOnly
 
 const toParams = (
 	{ keyword, status }: WebsiteFilters,

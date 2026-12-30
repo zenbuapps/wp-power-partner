@@ -203,6 +203,8 @@ PowerCloud API key 儲存方式:
 | POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 45） |
 | POST | `/powercloud/sites/{id}/domain-check` | 已登入 | `{domain}` 換網域前檢查自己站台的新網域指到哪裡，回 `{records: {a}, expectedIp, available}`。每人 10 分鐘 10 次，超過回 429；查不到結果回 502（常見陷阱 47） |
 | POST | `/powercloud/sites/{id}/domain-failure/dismiss` | 已登入 | 關閉自己站台的「網域變更失敗」提示 |
+| GET | `/site-subscriptions` | `manage_options` | `site_ids[]`（最多 100 個）對應的訂閱：`{subscriptions, ended, disable_at}`，以網站 id 為 key（常見陷阱 48） |
+| GET | `/ended-sites` | `manage_options` | 綁定的訂閱全部已結束、且不在寬限期內的網站 id；查詢失敗回 500 |
 | GET | `/customers-by-search` | `manage_options` | 搜尋用戶 |
 | GET | `/customers` | 已登入（`is_user_logged_in`） | 以 ID 陣列查詢用戶。3.5.5 起不再 public；非管理員只能查自己，範圍不含自己時回空陣列（見常見陷阱 32） |
 
@@ -404,3 +406,4 @@ string $key, $enabled, $subject, $body, $action_name, $days, $operator; bool $un
 45. **換網域送出成功不等於變更成功（issue #59）** — 主機端只是排進佇列，數分鐘後才有結果，前後台都由 `js/src/components/DomainChange` 依站台列表的狀態顯示在該站那一列，不可再於送出後顯示成功。判斷邏輯在 `domainChange.ts`（不依賴 React，`pnpm test:js` 測試）：只採用送出之後才取得的列表；送出前就存在的失敗紀錄（比對 `at`）不當成這一次的結果；主機端網域已更新才算成功；查詢失敗顯示「目前查不到結果」。後台直接讀主機端欄位，前台由 `CustomerSites::to_public()` 整理成 `domainChange`——主機端的失敗原文可能帶其他網站的名稱與 IP，給客戶前一律經 `public_failure_reason()` 換成固定文案。舊架構（WPCD）查不到結果，只顯示「已送出，請稍後確認」。
 46. **新架構網站列表的查詢參數只能送主機端認得的（issue #61）** — 主機端收到不認得的參數會整個請求回 400，搜尋就是因為送了 `websiteKeyword`（主機端拼成 `webisteKeyword`）而失效，並在 `bc2d81e` 被註解掉。參數一律由 `SiteList/websiteQuery.ts` 組出，兩種拼法都支援（收到 400 換另一種並記住），新增條件前先確認主機端有這個欄位。舊架構（WPCD）的 `apps` 端點沒有關鍵字參數，不能搜尋。
 47. **換網域前的 DNS 檢查只提醒、不擋住送出（issue #63）** — 主機端 `GET /dns/check` 回目前的 A 紀錄與應指向的 IP；後台直接呼叫，前台走 `/powercloud/sites/{id}/domain-check`（先計次、再確認歸屬），⛔ 不可拿掉歸屬確認與次數限制，否則會變成任何客戶都能用的 DNS 查詢工具。判斷在 `DomainChange/domainCheck.ts`（不依賴 React，`pnpm test:js` 測試）：已指對直接送出；其餘（未指對、沒有紀錄、CDN 代理、網域被其他網站使用、無法檢查）先在視窗顯示結果，按「仍要變更」照樣送出。主機端不會回報代理，由前端比對 Cloudflare 公布的 IP 範圍；走代理的網域主機端一定會擋下，所以文案要請客戶先關閉代理。主機端把查詢失敗也回成空陣列，「沒有紀錄」因此不能說成網域不存在。舊架構（WPCD）沒有檢查端點，只在視窗顯示應指向的 IP。
+48. **網站列表的「訂閱已結束、網站還開著」只標示、不會停用（issue #62）** — `Domains\Site\Core\SiteStatusApi` 只讀本站資料：全部綁定的訂閱都是 cancelled / expired 才算結束，規則與 `LiveBinding` 相同；還有停用排程的算寬限期，只寫預計日期。網站是否還開著由前端以列表資料判斷（`SiteSubscription/siteSubscription.ts`，`pnpm test:js` 測試），查不到或狀態異常寫「無法確認」，不可當成已停用。篩選時主機端與雲端都不知道訂閱狀態，前端要抓完整份網站清單再比對，抓不完就報錯，不可只顯示部分結果；沒有已結束的訂閱時不抓。

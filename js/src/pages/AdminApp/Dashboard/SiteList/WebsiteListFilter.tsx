@@ -1,4 +1,4 @@
-import { Button, Input, Select } from 'antd'
+import { Button, Checkbox, Input, Select } from 'antd'
 import { useEffect, useState } from 'react'
 import {
 	EMPTY_FILTERS,
@@ -53,9 +53,21 @@ const WebsiteListFilter = ({ filters, onChange }: WebsiteListFilterProps) => {
 				value={filters.status}
 				options={STATUS_OPTIONS}
 				onChange={(status) =>
-					onChange({ keyword: normalizeKeyword(input), status })
+					onChange({ ...filters, keyword: normalizeKeyword(input), status })
 				}
 			/>
+			<Checkbox
+				checked={filters.endedOnly}
+				onChange={(event) =>
+					onChange({
+						...filters,
+						keyword: normalizeKeyword(input),
+						endedOnly: event.target.checked,
+					})
+				}
+			>
+				只看訂閱已結束、網站還開著
+			</Checkbox>
 			{hasFilters(filters) && (
 				<Button type="link" onClick={() => onChange(EMPTY_FILTERS)}>
 					清除條件
