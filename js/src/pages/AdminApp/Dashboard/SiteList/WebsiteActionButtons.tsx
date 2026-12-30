@@ -18,6 +18,9 @@ interface WebsiteActionButtonsProps {
 	onDelete: (id: string) => void
 	onChangeDomain: (website: IWebsite) => void
 
+	/** 網域變更中，不可重複送出 */
+	isChangingDomain?: boolean
+
 	/**
 	 * 是否顯示「刪除網站」選項（來自設定 power_partner_allow_delete_site）
 	 *
@@ -45,6 +48,7 @@ const WebsiteActionButtons = ({
 	onStop,
 	onDelete,
 	onChangeDomain,
+	isChangingDomain = false,
 	allowDelete,
 }: WebsiteActionButtonsProps) => {
 	const domain = getDomain(record)
@@ -59,7 +63,7 @@ const WebsiteActionButtons = ({
 				key: 'change-domain',
 				icon: <GlobalOutlined />,
 				label: '變更域名',
-				disabled: isStopped,
+				disabled: isStopped || isChangingDomain,
 				onClick: () => onChangeDomain(record),
 			},
 		]

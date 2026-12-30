@@ -261,7 +261,7 @@ abstract class FetchPowerCloud
 	}
 
 	/**
-	 * 代替前台客戶操作站台（start / stop / domain）
+	 * 代替前台客戶操作站台（start / stop / domain / domain-failure/dismiss）
 	 *
 	 * 回應可能帶站台憑證：不寫進 log，也不可原樣回傳給瀏覽器，只取 message。
 	 * 呼叫前必須先確認站台屬於該客戶（Domains\PowerCloud\Services\CustomerSites）。
@@ -270,7 +270,7 @@ abstract class FetchPowerCloud
 	 * @param string               $website_id 網站 ID
 	 * @param string               $action     start / stop / domain
 	 * @param array<string, mixed> $body       請求內容
-	 * @return array{ok: bool, status: int, message: string} status 0 代表沒有收到回應
+	 * @return array{ok: bool, status: int, message: string, request_id?: string} status 0 代表沒有收到回應；request_id 只有排進佇列的操作才有
 	 */
 	public static function patch_website(string $user_id, string $website_id, string $action, array $body = []): array
 	{
@@ -309,10 +309,13 @@ abstract class FetchPowerCloud
 		$status = (int) \wp_remote_retrieve_response_code($response);
 		if ($status >= 200 && $status < 300) {
 			Plugin::logger('patch_website success', 'info', [ ...$context, 'response_code' => $status ]);
+			$decoded    = json_decode((string) \wp_remote_retrieve_body($response), true);
+			$request_id = is_array($decoded) ? ($decoded['requestId'] ?? '') : '';
 			return [
-				'ok'      => true,
-				'status'  => $status,
-				'message' => '',
+				'ok'         => true,
+				'status'     => $status,
+				'message'    => '',
+				'request_id' => is_string($request_id) ? $request_id : '',
 			];
 		}
 

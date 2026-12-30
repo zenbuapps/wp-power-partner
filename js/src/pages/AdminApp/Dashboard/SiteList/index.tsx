@@ -7,7 +7,7 @@ import {
 	ReloadOutlined,
 	SyncOutlined,
 } from '@ant-design/icons'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import {
 	Alert,
 	Button,
@@ -28,7 +28,7 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { useAtomValue, useSetAtom } from 'jotai'
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import {
 	EPowercloudIdentityStatusEnum,
@@ -43,15 +43,25 @@ import {
 	useCustomers,
 	useTable,
 } from '@/components/SiteListTable'
+import {
+	DomainChangeStatus,
+	toDomainChange,
+	useDomainChanges,
+} from '@/components/DomainChange'
 import ContentCard from '@/components/ContentCard'
 import { globalLoadingAtom, identityAtom } from '@/pages/AdminApp/Atom/atom'
 import WebsiteActionButtons from './WebsiteActionButtons'
-import WebsiteListFilter, {
-	defaultFilters,
+import WebsiteListFilter from './WebsiteListFilter'
+import {
+	EMPTY_FILTERS,
+	hasFilters,
+	isBadRequest,
+	queryWebsites,
 	WebsiteFilters,
-} from './WebsiteListFilter'
+} from './websiteQuery'
 import type { IWebsite, IWebsiteResponse } from './types'
 import { useSubscriptionApps } from './hooks/useSubscriptionApps'
+import { getErrorMessage } from '@/utils'
 import { SubscriptionBinding } from './SubscriptionBinding'
 
 const { Text, Link } = Typography
@@ -62,14 +72,19 @@ const statusColorMap: Record<string, string> = {
 	running: 'success',
 	stopped: 'warning',
 	deleting: 'error',
+	updating: 'processing',
+	error: 'error',
 }
 
 // 網站狀態對應的文字
 const statusTextMap: Record<string, string> = {
+	pending: '等待建立',
 	creating: '建置中',
 	running: '運行中',
 	stopped: '已停止',
 	deleting: '刪除中',
+	updating: '處理中',
+	error: '異常',
 }
 
 // 容器數量編輯組件
@@ -164,9 +179,7 @@ const PowercloudContent = () => {
 	const allowDelete = useAtomValue(allowDeleteSiteAtom)
 	const powerCloudInstance = usePowerCloudAxiosWithApiKey(powerCloudAxios)
 	const [pagination, setPagination] = useState({ page: 1, limit: 10 })
-	const [searchFilters, setSearchFilters] =
-		useState<WebsiteFilters>(defaultFilters)
-	const [hasSearched, setHasSearched] = useState(false)
+	const [filters, setFilters] = useState<WebsiteFilters>(EMPTY_FILTERS)
 	const [isChangeDomainModalOpen, setIsChangeDomainModalOpen] = useState(false)
 	const [selectedWebsite, setSelectedWebsite] = useState<IWebsite | null>(null)
 	const [form] = Form.useForm()
@@ -178,41 +191,23 @@ const PowercloudContent = () => {
 		isFetching,
 		isError,
 		error,
+		dataUpdatedAt,
+		isPlaceholderData,
 	} = useQuery({
 		queryKey: [
 			'powercloud-websites',
 			pagination.page,
 			pagination.limit,
-			searchFilters,
+			filters,
 		],
-		queryFn: () => {
-			const params = new URLSearchParams({
-				page: String(pagination.page),
-				limit: String(pagination.limit),
-			})
-			if (searchFilters.websiteKeyword)
-				params.set('websiteKeyword', searchFilters.websiteKeyword)
-			if (searchFilters.userKeyword)
-				params.set('userKeyword', searchFilters.userKeyword)
-			if (searchFilters.status) params.set('status', searchFilters.status)
-			if (searchFilters.startDailyCostPrice != null)
-				params.set(
-					'startDailyCostPrice',
-					String(searchFilters.startDailyCostPrice)
-				)
-			if (searchFilters.endDailyCostPrice != null)
-				params.set(
-					'endDailyCostPrice',
-					String(searchFilters.endDailyCostPrice)
-				)
-			if (searchFilters.startDate)
-				params.set('startDate', searchFilters.startDate)
-			if (searchFilters.endDate) params.set('endDate', searchFilters.endDate)
-			return powerCloudInstance.get<IWebsiteResponse>(
-				`/websites?${params.toString()}`
-			)
-		},
-		retry: 2,
+		queryFn: () =>
+			queryWebsites(filters, pagination, (params) =>
+				powerCloudInstance.get<IWebsiteResponse>('/websites', { params })
+			),
+		// 換頁或換條件時先留著原本的列表，搜尋框才不會跟著整頁載入畫面消失
+		placeholderData: keepPreviousData,
+		// 400 是條件不被接受，重試結果一樣
+		retry: (count, queryError) => count < 2 && !isBadRequest(queryError),
 	})
 
 	const { mutate: deleteWebsite } = useMutation({
@@ -241,27 +236,34 @@ const PowercloudContent = () => {
 		},
 	})
 
-	const { mutate: changeDomain, isPending: isChangingDomain } = useMutation({
-		mutationFn: ({ id, newDomain }: { id: string; newDomain: string }) => {
-			return powerCloudInstance.patch(`/wordpress/${id}/domain`, {
-				domain: newDomain,
-			})
-		},
-		onSuccess: () => {
-			message.success('域名變更成功')
-			setIsChangeDomainModalOpen(false)
-			form.resetFields()
-			refetch()
-		},
-		onError: (error: any) => {
-			message.error(
-				`域名變更失敗: ${error?.response?.data?.message || error.message}`
-			)
+	const websites = data?.data?.data || []
+	const total = data?.data?.total || 0
+
+	const toChangeTarget = (website: IWebsite) => ({
+		id: website.id,
+		domain: getDomain(website),
+		change: toDomainChange(website),
+	})
+	const domainChanges = useDomainChanges({
+		sites: websites.map(toChangeTarget),
+		dataUpdatedAt,
+		isError,
+		refetch,
+	})
+
+	const { mutate: dismissDomainFailure } = useMutation({
+		mutationFn: (id: string) =>
+			powerCloudInstance.patch(`/wordpress/${id}/domain-failure/dismiss`),
+		onSuccess: () => refetch(),
+		onError: (dismissError) => {
+			message.error(getErrorMessage(dismissError, '關閉提示失敗，請稍後再試'))
 		},
 	})
 
-	const websites = data?.data?.data || []
-	const total = data?.data?.total || 0
+	const handleDismissDomainChange = (website: IWebsite) => {
+		domainChanges.forget(website.id)
+		if (website.lastDomainSwitchFailure) dismissDomainFailure(website.id)
+	}
 
 	// Batch query subscription mapping for all loaded websites
 	const websiteIds = websites.map((w: IWebsite) => w.id)
@@ -295,22 +297,28 @@ const PowercloudContent = () => {
 	const handleChangeDomain = () => {
 		form.validateFields().then((values) => {
 			if (selectedWebsite) {
-				changeDomain({
-					id: selectedWebsite.id,
-					newDomain: values.newDomain,
-				})
+				setIsChangeDomainModalOpen(false)
+				domainChanges.submit(
+					toChangeTarget(selectedWebsite),
+					values.newDomain,
+					async () => {
+						const response = await powerCloudInstance.patch<{
+							requestId?: string
+						}>(`/wordpress/${selectedWebsite.id}/domain`, {
+							domain: values.newDomain,
+						})
+						return response.data?.requestId
+					}
+				)
+				form.resetFields()
 			}
 		})
 	}
 
-	const handleSearch = useCallback(
-		(filters: WebsiteFilters) => {
-			setSearchFilters(filters)
-			setHasSearched(true)
-			setPagination((prev) => ({ ...prev, page: 1 }))
-		},
-		[]
-	)
+	const handleFilterChange = (next: WebsiteFilters) => {
+		setFilters(next)
+		setPagination((prev) => ({ ...prev, page: 1 }))
+	}
 
 	const columns: ColumnsType<IWebsite> = [
 		{
@@ -345,6 +353,10 @@ const PowercloudContent = () => {
 								style={{ fontSize: 10 }}
 							/>
 						</div>
+						<DomainChangeStatus
+							state={domainChanges.states[record.id]}
+							onDismiss={() => handleDismissDomainChange(record)}
+						/>
 					</Space>
 				)
 			},
@@ -507,6 +519,9 @@ const PowercloudContent = () => {
 					onStop={handleStop}
 					onDelete={handleDelete}
 					onChangeDomain={handleShowChangeDomainModal}
+					isChangingDomain={
+						domainChanges.states[record.id]?.type === 'pending'
+					}
 					allowDelete={allowDelete}
 				/>
 			),
@@ -526,7 +541,8 @@ const PowercloudContent = () => {
 
 	return (
 		<div className="space-y-4">
-			<div className="flex justify-end">
+			<div className="flex flex-wrap justify-between gap-2">
+				<WebsiteListFilter filters={filters} onChange={handleFilterChange} />
 				<Button
 					type="primary"
 					icon={<PlusOutlined />}
@@ -535,9 +551,6 @@ const PowercloudContent = () => {
 					新增網站
 				</Button>
 			</div>
-			{/* <ContentCard>
-				<WebsiteListFilter onSearch={handleSearch} />
-			</ContentCard> */}
 
 			{isError && (
 				<Alert
@@ -554,7 +567,7 @@ const PowercloudContent = () => {
 				/>
 			)}
 
-			{!websites.length && !hasSearched && !isError ? (
+			{!websites.length && !hasFilters(filters) && !isPlaceholderData && !isError ? (
 				<ContentCard>
 					<div style={{ padding: '60px 0', textAlign: 'center' }}>
 						<Text type="secondary">尚無網站資料，請前往「手動開站」建立您的第一個網站</Text>
@@ -586,8 +599,22 @@ const PowercloudContent = () => {
 						columns={columns}
 						dataSource={websites}
 						rowKey="id"
-						loading={isFetching}
+						loading={isFetching && !domainChanges.isPolling}
 						scroll={{ x: 'max-content' }}
+						locale={
+							hasFilters(filters) && !isError
+								? {
+										emptyText: (
+											<div className="sticky left-0 py-8">
+												<div className="mb-2">沒有符合條件的網站</div>
+												<Button onClick={() => handleFilterChange(EMPTY_FILTERS)}>
+													清除條件
+												</Button>
+											</div>
+										),
+									}
+								: undefined
+						}
 						pagination={{
 							current: pagination.page,
 							pageSize: pagination.limit,
@@ -613,7 +640,6 @@ const PowercloudContent = () => {
 					form.resetFields()
 				}}
 				onOk={handleChangeDomain}
-				confirmLoading={isChangingDomain}
 				okText="確認變更域名"
 				cancelText="取消"
 				okButtonProps={{ danger: true }}
