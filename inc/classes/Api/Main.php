@@ -9,6 +9,7 @@ use J7\PowerPartner\Api\Fetch;
 use J7\PowerPartner\Domains\Email\Core\SubscriptionEmailHooks as EmailService;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\ShopSubscription;
+use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 use J7\WpUtils\Classes\WP;
 
 /**
@@ -413,6 +414,10 @@ final class Main
 			WP::include_required_params($params, ['user_id']);
 			$user_id = $params['user_id'] ?? 0;
 
+			if (SubscriptionUtils::is_hpos()) {
+				return self::subscriptions_response(self::get_hpos_subscriptions(is_numeric($user_id) ? (int) $user_id : 0));
+			}
+
 			$subscriptions = \get_posts(
 				[
 					'numberposts' => -1,
@@ -436,13 +441,7 @@ final class Main
 				$subscriptions
 			);
 
-			$response = new \WP_REST_Response($formatted_subscriptions);
-
-			// set pagination in header
-			$response->header('X-WP-Total', (string) count($formatted_subscriptions));
-			$response->header('X-WP-TotalPages', '1');
-
-			return $response;
+			return self::subscriptions_response($formatted_subscriptions);
 		} catch (\Throwable $th) {
 			return new \WP_REST_Response(
 				[
@@ -452,6 +451,62 @@ final class Main
 				500
 			);
 		}
+	}
+
+	/**
+	 * HPOS 下列出用戶的訂閱：關閉同步時 posts 表沒有訂閱，get_posts 查不到
+	 *
+	 * @param int $user_id 用戶 id
+	 * @return array<int, array<string, mixed>>
+	 */
+	private static function get_hpos_subscriptions( int $user_id ): array {
+		if ($user_id <= 0) {
+			return [];
+		}
+
+		/** @var array<int, int> $ids return => ids 時回傳的是 id 陣列 */
+		$ids = \wc_get_orders(
+			[
+				'type'        => ShopSubscription::POST_TYPE,
+				'customer_id' => $user_id,
+				'status'      => [ 'wc-on-hold', 'wc-active', 'wc-pending', 'wc-expired', 'wc-pending-cancel' ],
+				'limit'       => -1,
+				'return'      => 'ids',
+				'orderby'     => 'date',
+				'order'       => 'DESC',
+			]
+		);
+
+		$subscriptions = [];
+		foreach ($ids as $id) {
+			$subscription = \wcs_get_subscription($id);
+			if (! $subscription) {
+				continue;
+			}
+			$date            = $subscription->get_date_created()?->date('Y-m-d H:i:s') ?? '';
+			$post            = \get_post($id);
+			$subscriptions[] = [
+				'id'              => (string) $id,
+				'status'          => 'wc-' . $subscription->get_status(),
+				'post_title'      => $post instanceof \WP_Post && ShopSubscription::POST_TYPE === $post->post_type && '' !== $post->post_title ? $post->post_title : "訂閱 – {$date}",
+				'post_date'       => $date,
+				'linked_site_ids' => array_values(ShopSubscription::get_linked_site_ids($id)),
+			];
+		}
+		return $subscriptions;
+	}
+
+	/**
+	 * GET /subscriptions 的回應，分頁資訊放在 header
+	 *
+	 * @param array<int, array<string, mixed>> $subscriptions 訂閱
+	 * @return \WP_REST_Response
+	 */
+	private static function subscriptions_response( array $subscriptions ): \WP_REST_Response {
+		$response = new \WP_REST_Response($subscriptions);
+		$response->header('X-WP-Total', (string) count($subscriptions));
+		$response->header('X-WP-TotalPages', '1');
+		return $response;
 	}
 
 	/**
@@ -592,16 +647,7 @@ final class Main
 		$apps = [];
 
 		foreach ($app_ids as $app_id) {
-			$args = [
-				'post_type'      => ShopSubscription::POST_TYPE,
-				'posts_per_page' => -1,
-				'post_status'    => 'any',
-				'fields'         => 'ids',
-				'meta_key'       => SiteSync::LINKED_SITE_IDS_META_KEY,
-				'meta_value'     => $app_id,
-			];
-
-			$subscription_ids = \get_posts($args);
+			$subscription_ids = SubscriptionUtils::find_ids_by_meta(SiteSync::LINKED_SITE_IDS_META_KEY, is_scalar($app_id) ? (string) $app_id : '');
 
 			$apps[] = [
 				'app_id'           => (string) $app_id,

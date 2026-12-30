@@ -8,6 +8,7 @@ use J7\PowerPartner\Plugin;
 use J7\Powerhouse\Domains\AsSchedulerHandler\Shared\Base;
 use J7\PowerPartner\Api\Fetch;
 use J7\PowerPartner\ShopSubscription;
+use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\Api\FetchPowerCloud;
@@ -76,6 +77,9 @@ final class DisableSiteScheduler extends Base {
 
 		$current_user_id = $parent_order->get_customer_id();
 
+		/** @var array<int|string, mixed>|null $sites_to_disable 每次執行只判斷一次，避免多商品訂單重複寫備註 */
+		$sites_to_disable = null;
+
 		$items = $parent_order->get_items();
 		foreach ( $items as $item ) {
 			/** @var \WC_Order_Item_Product $item */
@@ -93,12 +97,10 @@ final class DisableSiteScheduler extends Base {
 			// 架構由 LinkedSites::resolve_host_type 判斷（明確 host_type 優先，空值時以 id 格式推斷：數字=WPCD、其餘=PowerCloud）
 			// 不再「空值一律 powercloud」，避免把舊 WPCD 站（數字 id）誤導去 PowerCloud API 而靜默失敗（issue #18）
 			if (!empty($linked_site_ids)) {
-				foreach ($linked_site_ids as $site_id) {
-					$site_id = (string) $site_id;
-					if ('' === $site_id) {
-						continue;
-					}
-
+				// 仍綁在其他有效訂閱上的網站正在使用中，不可停用
+				$sites_to_disable ??= array_filter( $linked_site_ids, static fn( $site_id ): bool => '' !== (string) $site_id && ! self::keep_if_in_use( $subscription, (string) $site_id ) );
+				foreach ($sites_to_disable as $site_id) {
+					$site_id   = (string) $site_id;
 					$host_type = LinkedSites::resolve_host_type($product_host_type, $site_id);
 
 					if (LinkedSites::WPCD_HOST_TYPE === $host_type) {
@@ -121,6 +123,12 @@ final class DisableSiteScheduler extends Base {
 					Plugin::logger($note, $success ? 'info' : 'error');
 				}
 				continue;
+			}
+
+			// 綁定是被明確解除的：原始開站紀錄裡的網站已經不歸這筆訂閱管
+			if ( $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
+				$subscription->add_order_note( '未停用網站：此訂閱的網站綁定已解除' );
+				return;
 			}
 
 			// Fallback: 無 pp_linked_site_ids 時，從 order item meta 提取 PowerCloud websiteId（相容舊資料）
@@ -149,6 +157,10 @@ final class DisableSiteScheduler extends Base {
 				continue;
 			}
 
+			if ( self::keep_if_in_use( $subscription, $website_id ) ) {
+				continue;
+			}
+
 			$success = FetchPowerCloud::disable_site((string) $current_user_id, $website_id);
 			if ($success) {
 				$note = "已停用網站，訂閱ID: {$subscription_id}，上層訂單號碼: {$order_id}，websiteId: {$website_id}";
@@ -160,6 +172,26 @@ final class DisableSiteScheduler extends Base {
 			Plugin::logger($note, $success ? 'info' : 'error');
 			continue;
 		}
+	}
+
+	/**
+	 * 網站仍綁在其他有效訂閱（或無法判斷）時保留，並寫入訂單備註
+	 *
+	 * @param \WC_Subscription $subscription 要停用網站的訂閱
+	 * @param string           $site_id      網站 id
+	 * @return bool 是否保留
+	 */
+	private static function keep_if_in_use( \WC_Subscription $subscription, string $site_id ): bool {
+		$other_ids = LiveBinding::find_others( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id, $subscription->get_id() );
+		if ( [] === $other_ids ) {
+			return false;
+		}
+
+		$reason = null === $other_ids ? '無法確認是否綁在其他訂閱' : '仍綁在其他有效訂閱 #' . implode( '、#', $other_ids );
+		$note   = "保留網站，未停用：{$site_id}（{$reason}）";
+		$subscription->add_order_note( $note );
+		Plugin::logger( $note, 'info', [ 'subscription_id' => $subscription->get_id() ] );
+		return true;
 	}
 
 	/**

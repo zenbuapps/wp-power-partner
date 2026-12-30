@@ -119,7 +119,7 @@ Customer buys subscription
 管理網站停用/恢復排程。
 
 - **`Core\DisableHooks`** — Singleton。`SUBSCRIPTION_FAILED` → 排程停用；`SUBSCRIPTION_SUCCESS` → 取消排程 + 重新啟用。重新啟用時逐站以 `LinkedSites::resolve_host_type()` 判斷架構（與停用對齊），WPCD / PowerCloud 啟用失敗（非 2xx / WP_Error）時皆寫入「重新啟用網站失敗」訂單備註 + error log（issue #18）。
-- **`Services\DisableSiteScheduler`** — ActionScheduler 包裝。args 包含 `{subscription_id}`。停用時**逐站**以 `LinkedSites::resolve_host_type($product_host_type, $site_id)` 判斷架構（**純數字 site id 一律 WPCD，覆寫產品 host_type；非純數字 UUID 才參考明確 host_type，空值預設 PowerCloud**），不靠產品欄位覆寫 id 格式（issue #18；#38621：產品被誤設 powercloud 但站是數字 WPCD id → PowerCloud 回 400 "uuid is expected"）。WPCD 與 PowerCloud 路徑皆依回傳值寫入「已停用網站」或「停用網站失敗」訂單備註（issue #13 / #18：API 失敗不再被誤記為成功）。
+- **`Services\DisableSiteScheduler`** — ActionScheduler 包裝。args 包含 `{subscription_id}`。停用時**逐站**以 `LinkedSites::resolve_host_type($product_host_type, $site_id)` 判斷架構（**純數字 site id 一律 WPCD，覆寫產品 host_type；非純數字 UUID 才參考明確 host_type，空值預設 PowerCloud**），不靠產品欄位覆寫 id 格式（issue #18；#38621：產品被誤設 powercloud 但站是數字 WPCD id → PowerCloud 回 400 "uuid is expected"）。停用前逐站以 `LiveBinding` 確認沒有綁在其他有效訂閱上，仍在使用就保留並寫備註；綁定已被明確清空的訂閱不退回原始開站紀錄（CLAUDE.md 常見陷阱 44）。WPCD 與 PowerCloud 路徑皆依回傳值寫入「已停用網站」或「停用網站失敗」訂單備註（issue #13 / #18：API 失敗不再被誤記為成功）。
 
 ### `Domains\LC`（License Codes）
 管理授權碼生命週期，透過 `cloud.luke.cafe` API，經 `Cloud\Services\CloudClient` 發送（原本用 Powerhouse 的 `Api\Base`；`CloudClient` 的 `remote_get/post/delete` 簽名與它相同，LC 4 檔以 `use ...CloudClient as CloudApi` 別名換入）。
@@ -127,7 +127,7 @@ Customer buys subscription
 - **`Core\LifeCycle`** — `INITIAL_PAYMENT_COMPLETE` 建立 LCs；`SUBSCRIPTION_FAILED` 排程停用（延遲 4 小時）；`SUBSCRIPTION_SUCCESS` 恢復（帶 `legacy_on_not_owner`）。成敗看 HTTP 2xx（`CloudClient::is_success()`），失敗統一走 `log_failure()`：備註「❌失敗」+ error log；建立失敗時不寫 `lc_id`。
 - **`Core\Api`** — 管理端授權碼 REST API。
 - **`Services\SubscriptionLicenseCodes`** — Abstract。讀取訂閱綁定的授權碼（相容傳統訂單表與 HPOS），`get_expirable_ids()`（排程時）與 `partition_expirable()`（執行時）是停用範圍的唯一判斷，見 CLAUDE.md 常見陷阱 43。
-- **`Subscription\Utils\LiveBinding`** — Abstract。停用前確認同一個授權碼沒有綁在其他有效訂閱上，判斷不出來就視為有效。
+- **`Subscription\Utils\LiveBinding`** — Abstract。停用前確認同一個授權碼或網站沒有綁在其他有效訂閱上，判斷不出來就視為有效。
 - **`Services\ExpireHandler`** — ActionScheduler 包裝，延遲 LC 停用（`license-codes/expire`，帶 `legacy_on_not_owner`；失敗走 `LifeCycle::log_failure()`）。
 
 ### `Domains\Cloud`（CloudServer 連線，v3.6.0）

@@ -10,6 +10,7 @@ namespace J7\PowerPartner;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\Utils\Base;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
+use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 
 
 /**
@@ -43,6 +44,14 @@ final class ShopSubscription {
 	 */
 	const LINKED_SITE_IDS_UPDATED_ACTION = 'pp_linked_site_ids_updated';
 
+
+	/**
+	 * 綁定被清空的標記（'1'），再次綁定網站時移除
+	 *
+	 * 沒有任何綁定時，停用網站會退回去讀原始訂單的開站紀錄（相容沒有 pp_linked_site_ids 的舊資料）。
+	 * 明確解綁的訂閱不可走那條路，否則會停掉已經改綁給別人的網站。
+	 */
+	const LINKED_SITES_CLEARED_META_KEY = 'pp_linked_site_ids_cleared';
 
 	/** Constructor */
 	public function __construct() {
@@ -166,6 +175,12 @@ final class ShopSubscription {
 			$subscription->add_meta_data( SiteSync::LINKED_SITE_IDS_META_KEY, (string) $site_id, false );
 		}
 
+		if ( $linked_site_ids ) {
+			$subscription->delete_meta_data( self::LINKED_SITES_CLEARED_META_KEY );
+		} else {
+			$subscription->update_meta_data( self::LINKED_SITES_CLEARED_META_KEY, '1' );
+		}
+
 		// 記錄變更
 		$subscription->add_order_note(
 			\sprintf(
@@ -242,6 +257,16 @@ final class ShopSubscription {
 	}
 
 	/**
+	 * 找出綁定了指定網站的訂閱
+	 *
+	 * @param mixed $site_id 網站 id
+	 * @return array<int, int> 訂閱 ids
+	 */
+	private static function find_subscription_ids_by_site_id( mixed $site_id ): array {
+		return SubscriptionUtils::find_ids_by_meta( SiteSync::LINKED_SITE_IDS_META_KEY, is_scalar( $site_id ) ? (string) $site_id : '' );
+	}
+
+	/**
 	 * Remove linked site ids
 	 * 移除訂單網站的 site id
 	 *
@@ -254,19 +279,9 @@ final class ShopSubscription {
 			$subscription_ids_to_check = [];
 
 			foreach ( $linked_site_ids as $site_id ) {
-				$args = [
-					'post_type'      => self::POST_TYPE,
-					'posts_per_page' => -1,
-					'post_status'    => 'any',
-					'fields'         => 'ids',
-					'meta_key'       => SiteSync::LINKED_SITE_IDS_META_KEY,
-					'meta_value'     => (string) $site_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				];
-
-				$subscription_ids          = \get_posts( $args );
 				$subscription_ids_to_check = [
 					...$subscription_ids_to_check,
-					...$subscription_ids,
+					...self::find_subscription_ids_by_site_id( $site_id ),
 				];
 			}
 
