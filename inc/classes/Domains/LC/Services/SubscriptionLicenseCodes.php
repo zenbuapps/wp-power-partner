@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace J7\PowerPartner\Domains\LC\Services;
 
-use Automattic\WooCommerce\Utilities\OrderUtil;
+use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 
 /**
@@ -25,7 +25,7 @@ abstract class SubscriptionLicenseCodes {
 	 * @return array<int, string> 不重複的授權碼 id
 	 */
 	public static function get_ids( \WC_Subscription $subscription ): array {
-		if ( ! self::is_hpos() ) {
+		if ( ! SubscriptionUtils::is_hpos() ) {
 			return self::get_post_meta_ids( $subscription->get_id() );
 		}
 
@@ -51,7 +51,7 @@ abstract class SubscriptionLicenseCodes {
 	 */
 	public static function get_expirable_ids( \WC_Subscription $subscription ): array {
 		$lc_ids = self::get_ids( $subscription );
-		if ( ! self::is_hpos() || 'yes' !== \get_option( 'woocommerce_custom_orders_table_data_sync_enabled' ) ) {
+		if ( ! SubscriptionUtils::is_hpos() || 'yes' !== \get_option( 'woocommerce_custom_orders_table_data_sync_enabled' ) ) {
 			return $lc_ids;
 		}
 
@@ -106,46 +106,7 @@ abstract class SubscriptionLicenseCodes {
 	 * @return array<int, int> 訂閱 id
 	 */
 	public static function find_subscription_ids( int $lc_id ): array {
-		if ( self::is_hpos() ) {
-			// 關閉同步時 posts 表只有 shop_order_placehold，WP_Query 查不到訂閱
-			/** @var array<int, int> $ids return => ids 時回傳的是 id 陣列 */
-			$ids = \wc_get_orders(
-				[
-					'type'       => 'shop_subscription',
-					'status'     => array_keys( \wcs_get_subscription_statuses() ),
-					'limit'      => -1,
-					'return'     => 'ids',
-					'meta_query' => [ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query
-						[
-							'key'   => self::META_KEY,
-							'value' => (string) $lc_id,
-						],
-					],
-				]
-			);
-			return array_values( array_map( 'intval', $ids ) );
-		}
-
-		$query = new \WP_Query(
-			[
-				'post_type'      => 'shop_subscription',
-				'post_status'    => 'any',
-				'posts_per_page' => -1,
-				'fields'         => 'ids',
-				'meta_key'       => self::META_KEY,
-				'meta_value'     => $lc_id,
-			]
-		);
-		return array_map( static fn( $post ): int => $post instanceof \WP_Post ? $post->ID : (int) $post, $query->posts );
-	}
-
-	/**
-	 * 訂單是否以 HPOS 為準
-	 *
-	 * @return bool
-	 */
-	private static function is_hpos(): bool {
-		return class_exists( OrderUtil::class ) && OrderUtil::custom_orders_table_usage_is_enabled();
+		return SubscriptionUtils::find_ids_by_meta( self::META_KEY, (string) $lc_id );
 	}
 
 	/**

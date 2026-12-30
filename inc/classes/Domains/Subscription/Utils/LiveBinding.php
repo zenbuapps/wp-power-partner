@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace J7\PowerPartner\Domains\Subscription\Utils;
 
-use Automattic\WooCommerce\Utilities\OrderUtil;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 
 /**
@@ -58,7 +57,7 @@ abstract class LiveBinding {
 	private static function query( string $meta_key, string $meta_value ): array|null {
 		global $wpdb;
 
-		$sql = class_exists( OrderUtil::class ) && OrderUtil::custom_orders_table_usage_is_enabled()
+		$sql = Base::is_hpos()
 		? "SELECT DISTINCT o.id FROM {$wpdb->prefix}wc_orders o INNER JOIN {$wpdb->prefix}wc_orders_meta m ON m.order_id = o.id WHERE o.type = 'shop_subscription' AND m.meta_key = %s AND m.meta_value = %s"
 		: "SELECT DISTINCT p.ID FROM {$wpdb->posts} p INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID WHERE p.post_type = 'shop_subscription' AND m.meta_key = %s AND m.meta_value = %s";
 
