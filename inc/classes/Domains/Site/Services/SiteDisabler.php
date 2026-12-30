@@ -8,6 +8,7 @@ use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Plugin;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
+use J7\PowerPartner\ShopSubscription;
 
 /**
  * 停用訂閱已結束的網站，失敗時自動重試（issue #62）
@@ -17,6 +18,9 @@ use J7\PowerPartner\Product\SiteSync;
  *
  * 只重試「這次停用失敗」：停用成功過一次就結束，之後網站又被打開也不再自動停用。
  * 無法排除「其實停用成功過、後來又被打開」時一律不再重試，只留下標示。
+ *
+ * 同一個網站可能同時歸好幾筆已結束的訂閱管（綁在多筆、或混合結帳的舊資料），只由其中一筆送出與重試，
+ * 其他的等它的結果；那一筆沒有處理完就離開時，等著的會自己接手，不會漏停。
  *
  * 只處理停用排程執行過的網站，外掛更新不會回頭停用以前漏停的站。
  *
@@ -33,6 +37,9 @@ abstract class SiteDisabler {
 
 	/** @var int 送出停用之前，網站還在處理中或查不到狀態時，最多先等幾次 */
 	const MAX_WAITS = 6;
+
+	/** @var string 等候其他訂閱停用同一個網站時的原因 */
+	const WAITING = '等候其他訂閱停用同一個網站';
 
 	/**
 	 * 註冊確認結果與重試的 callback
@@ -171,7 +178,8 @@ abstract class SiteDisabler {
 	 * @return void
 	 */
 	public static function on_manual_start_failed( string $site_id, array $previous, string $reason, bool $is_rejected ): void {
-		foreach ( LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [] as $subscription_id ) {
+		$bound_ids = LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [];
+		foreach ( array_unique( [ ...$bound_ids, ...array_keys( $previous ) ] ) as $subscription_id ) {
 			$subscription = SiteState::reload( $subscription_id );
 			if ( ! $subscription ) {
 				continue;
@@ -208,7 +216,7 @@ abstract class SiteDisabler {
 	 */
 	public static function forget_stop( string $site_id, ?int $opened_by = null ): array {
 		$previous = [];
-		foreach ( LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [] as $subscription_id ) {
+		foreach ( self::find_related_ids( $site_id, $opened_by ) as $subscription_id ) {
 			$subscription = $subscription_id === $opened_by ? null : SiteState::reload( $subscription_id );
 			if ( ! $subscription ) {
 				continue;
@@ -265,6 +273,9 @@ abstract class SiteDisabler {
 		$blocked_reason = self::get_blocked_reason( $subscription, $site_id );
 		if ( null !== $blocked_reason ) {
 			self::release( $subscription, $site_id, $state, $blocked_reason );
+			return;
+		}
+		if ( self::wait_for_others( $subscription, $site_id, $state ) ) {
 			return;
 		}
 
@@ -353,10 +364,15 @@ abstract class SiteDisabler {
 	 * @return void
 	 */
 	private static function hand_over( \WC_Subscription $subscription, string $site_id, array $state ): void {
-		$live_ids = LiveBinding::is_ended( $subscription )
-		? LiveBinding::find_others( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id, $subscription->get_id() )
-		: [ $subscription->get_id() ];
-		$live     = $live_ids ? SiteState::reload( reset( $live_ids ) ) : null;
+		$live_ids = [ $subscription->get_id() ];
+		if ( LiveBinding::is_ended( $subscription ) ) {
+			$live_ids = LiveBinding::find_others( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id, $subscription->get_id() );
+			if ( ! $live_ids && null !== SiteOwnership::get_keep_reason( $subscription, $site_id ) ) {
+				// 舊資料裡沒有綁定紀錄的另一筆，網站可能是它的
+				$live_ids = LiveBinding::filter_live( array_diff( self::find_related_ids( $site_id, $subscription->get_id() ), [ $subscription->get_id() ] ) );
+			}
+		}
+		$live = $live_ids ? SiteState::reload( reset( $live_ids ) ) : null;
 		if ( $live ) {
 			SiteStarter::resume( $live, $site_id, $state );
 		}
@@ -393,6 +409,11 @@ abstract class SiteDisabler {
 		$blocked_reason = self::get_blocked_reason( $subscription, $site_id );
 		if ( null !== $blocked_reason ) {
 			self::release( $subscription, $site_id, $state, $blocked_reason );
+			return;
+		}
+
+		// 查狀態的期間另一筆可能也開始停用：兩筆都存了進度之後才比先後，只會有一筆送出
+		if ( self::wait_for_others( $subscription, $site_id, $state, $sending['sent_at'] ) ) {
 			return;
 		}
 
@@ -507,7 +528,7 @@ abstract class SiteDisabler {
 
 		if ( '' === $site['error'] && '' !== $state['request_id'] ) {
 			// 主機端收下的停用沒有留下錯誤，代表成功過，之後又被啟動
-			self::finish( $subscription, $site_id, "網站停用後又被啟動，不再自動停用，{$label}", $state['is_ours'] && 'running' !== $site['status'] );
+			self::finish( $subscription, $site_id, "網站停用後又被啟動，不再自動停用，{$label}", $state['is_ours'] && 'running' !== $site['status'], 'running' === $site['status'] );
 			return;
 		}
 
@@ -631,6 +652,103 @@ abstract class SiteDisabler {
 			]
 		);
 		SiteState::note( $subscription, ( $note ?? "停用網站：{$site_id}（{$reason}）" ) . '，不再自動重試，請手動處理', 'error' );
+
+		// 等著這一筆的也到此為止，不再各自重來一輪
+		foreach ( self::find_related_ids( $site_id, $subscription->get_id() ) as $other_id ) {
+			$other       = $other_id === $subscription->get_id() ? null : SiteState::reload( $other_id );
+			$other_state = $other ? SiteState::get( $other, $site_id ) : null;
+			if ( $other && $other_state && self::WAITING === $other_state['reason'] && LiveBinding::is_ended( $other ) ) {
+				SiteState::save(
+					$other,
+					$site_id,
+					[
+						...$other_state,
+						'step'    => SiteState::STEP_FAILED,
+						'reason'  => $reason,
+						'next_at' => 0,
+					]
+				);
+				SiteState::note( $other, "未停用網站：{$site_id}（訂閱 #{$subscription->get_id()} 停用失敗：{$reason}），不再自動重試，請手動處理", 'error' );
+			}
+		}
+	}
+
+	/**
+	 * 另一筆已結束的訂閱正在停用或重試同一個網站時，這一筆先不送，等它的結果
+	 *
+	 * 只看進行中的進度：停用過或放棄過的可能是很久以前的另一輪，不能因此不停。
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @param string           $site_id      網站 id
+	 * @param State            $state        這一次送出之前的進度
+	 * @param int|null         $sent_at      這一筆已存下的送出時間，用來和同時開始的另一筆比先後；還沒存時為 null
+	 * @return bool 要等候時為 true，已排好下次再看的時間
+	 */
+	private static function wait_for_others( \WC_Subscription $subscription, string $site_id, array $state, ?int $sent_at = null ): bool {
+		$subscription_id = $subscription->get_id();
+		foreach ( self::find_related_ids( $site_id, $subscription_id ) as $other_id ) {
+			$other       = $other_id === $subscription_id ? null : SiteState::reload( $other_id );
+			$other_state = $other ? SiteState::get( $other, $site_id ) : null;
+			if ( ! $other || ! $other_state || ! LiveBinding::is_ended( $other ) || ! in_array( $other_state['step'], [ SiteState::STEP_VERIFYING, SiteState::STEP_RETRYING ], true ) ) {
+				continue;
+			}
+			// 過了一天都沒有執行，代表它的排程不見了，不再等
+			if ( $other_state['next_at'] < time() - DAY_IN_SECONDS ) {
+				continue;
+			}
+			if ( null !== $sent_at && [ $other_state['sent_at'], $other_id ] > [ $sent_at, $subscription_id ] ) {
+				continue;
+			}
+
+			SiteState::schedule(
+				$subscription,
+				$site_id,
+				[
+					...$state,
+					'step'     => SiteState::STEP_PENDING,
+					'failures' => 0,
+					'reason'   => self::WAITING,
+				],
+				max( 0, $other_state['next_at'] - time() ) + SiteState::VERIFY_DELAY
+			);
+			if ( self::WAITING !== $state['reason'] ) {
+				SiteState::note( $subscription, "訂閱 #{$other_id} 正在停用同一個網站，不重複送出，等它的結果：{$site_id}" );
+			}
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * 停用這個網站時要一起看的訂閱：綁著它的，加上同一張訂單裡沒有綁定紀錄、但開站紀錄有它的
+	 *
+	 * 舊版把整張訂單的網站都綁在第一筆訂閱，其他筆沒有綁定，會改從開站紀錄找到同一個網站。
+	 *
+	 * @param string   $site_id         網站 id
+	 * @param int|null $subscription_id 從哪一筆訂閱找同一張訂單的其他筆
+	 * @return array<int, int> 訂閱 id，可能包含 $subscription_id 自己
+	 */
+	private static function find_related_ids( string $site_id, ?int $subscription_id = null ): array {
+		$related_ids = LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [];
+		$sibling_ids = [];
+		foreach ( array_unique( array_filter( [ ...$related_ids, $subscription_id ] ) ) as $id ) {
+			$subscription = \wcs_get_subscription( $id );
+			if ( $subscription instanceof \WC_Subscription ) {
+				$sibling_ids = [ ...$sibling_ids, $id, ...LiveBinding::find_sibling_ids( $subscription ) ?? [] ];
+			}
+		}
+
+		foreach ( array_diff( array_unique( $sibling_ids ), $related_ids ) as $id ) {
+			$subscription = \wcs_get_subscription( $id );
+			$parent_order = $subscription ? $subscription->get_parent() : null;
+			if ( ! $subscription || ! $parent_order instanceof \WC_Order || array_filter( ShopSubscription::get_linked_site_ids( $id ) ) || ! SiteState::is_managed_by( $subscription, $site_id ) ) {
+				continue;
+			}
+			if ( in_array( $site_id, array_map( [ SiteOwnership::class, 'get_recorded_site_id' ], SiteOwnership::get_line_items( $parent_order ) ), true ) ) {
+				$related_ids[] = $id;
+			}
+		}
+		return $related_ids;
 	}
 
 	/**
@@ -640,17 +758,20 @@ abstract class SiteDisabler {
 	 * @param string           $site_id      網站 id
 	 * @param string           $note         訂單備註
 	 * @param bool             $is_ours      網站確定是這次停用的
+	 * @param bool             $is_open      確定網站現在開著
 	 * @return void
 	 */
-	private static function finish( \WC_Subscription $subscription, string $site_id, string $note, bool $is_ours ): void {
+	private static function finish( \WC_Subscription $subscription, string $site_id, string $note, bool $is_ours, bool $is_open = false ): void {
 		self::mark_done( $subscription, $site_id, $is_ours );
 		SiteState::note( $subscription, $note );
 
-		// 綁著同一個網站的其他已結束訂閱，輪到它們的停用排程時不會再停一次
-		foreach ( LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [] as $other_id ) {
+		// 同樣管著這個網站的其他已結束訂閱，輪到它們的停用排程時不會再停一次
+		foreach ( self::find_related_ids( $site_id, $subscription->get_id() ) as $other_id ) {
 			$other = $other_id === $subscription->get_id() ? null : SiteState::reload( $other_id );
 			if ( $other && LiveBinding::is_ended( $other ) ) {
-				self::mark_done( $other, $site_id, $is_ours );
+				// 網站還停著：另一筆先前停用它的紀錄仍然成立，不可蓋掉，否則恢復時不會打開
+				$was_ours = ! $is_open && ! empty( SiteState::get( $other, $site_id )['is_ours'] );
+				self::mark_done( $other, $site_id, $is_ours || $was_ours );
 			}
 		}
 		if ( $is_ours ) {

@@ -972,4 +972,231 @@ class SiteStopStartTest extends TestCase {
 		$this->assertCount( 1, $this->sent( 'stop' ) );
 		$this->assertSame( 'failed', $this->listed( self::WPCD )['progress']['step'] );
 	}
+
+	// ========== 混合結帳：同一站的請求不重複送出，也不漏送 ==========
+
+	private const CLOUD2 = 'aaaaaaaa-0000-4000-8000-000000000002';
+
+	/**
+	 * 一張訂單拆成月繳、年繳兩筆訂閱，各開一個新架構網站
+	 *
+	 * @param bool $is_old_data 舊版把兩個網站都綁在第一筆，第二筆沒有綁定；否則兩筆都綁著兩個網站
+	 * @return array{0: int, 1: int}
+	 */
+	private function create_pair( bool $is_old_data = true ): array {
+		$order = \wc_create_order( [ 'customer_id' => $this->customer_id ] );
+		$ids   = [];
+		foreach ( [ 'month' => self::CLOUD, 'year' => self::CLOUD2 ] as $period => $site_id ) {
+			$this->open[ $site_id ] = true;
+			$product                = new \WC_Product_Subscription();
+			$product->set_regular_price( '100' );
+			$product->update_meta_data( '_subscription_price', '100' );
+			$product->update_meta_data( '_subscription_period', $period );
+			$product->update_meta_data( '_subscription_period_interval', '1' );
+			$product->update_meta_data( LinkedSites::HOST_TYPE_FIELD_NAME, 'powercloud' );
+			$product->update_meta_data( LinkedSites::LINKED_SITE_FIELD_NAME, 'template' );
+			$product->save();
+			$item = $order->get_item( $order->add_product( $product ) );
+			$item->update_meta_data( SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY, (string) \wp_json_encode( [ [ 'status' => 201, 'data' => [ 'websiteId' => $site_id ] ] ] ) );
+			$item->save();
+			$order->save();
+
+			$subscription = \wcs_create_subscription(
+				[
+					'order_id'         => $order->get_id(),
+					'status'           => 'active',
+					'billing_period'   => $period,
+					'billing_interval' => 1,
+					'customer_id'      => $this->customer_id,
+				]
+			);
+			$subscription->add_product( $product );
+			if ( ! $ids || ! $is_old_data ) {
+				$subscription->add_meta_data( SiteSync::LINKED_SITE_IDS_META_KEY, self::CLOUD );
+				$subscription->add_meta_data( SiteSync::LINKED_SITE_IDS_META_KEY, self::CLOUD2 );
+			}
+			$subscription->save();
+			$ids[] = $subscription->get_id();
+		}
+		return $ids;
+	}
+
+	/** 兩筆都結束，停用排程緊接著執行 */
+	private function end_both( int $first, int $second ): void {
+		$this->set_status( $first, 'cancelled' );
+		$this->set_status( $second, 'cancelled' );
+		$this->run_pending( DisableSiteScheduler::get_hook(), $first );
+		$this->run_pending( DisableSiteScheduler::get_hook(), $second );
+	}
+
+	private function run_both( int $first, int $second ): void {
+		for ( $count = 0; $count < 40; $count++ ) {
+			$this->finish_jobs();
+			if ( 0 === $this->run_pending( self::RETRY, $first ) + $this->run_pending( self::RETRY, $second ) ) {
+				return;
+			}
+		}
+		$this->fail( '重試沒有上限' );
+	}
+
+	/** @param array<int, string> $expected 送出的請求，不計順序 */
+	private function assert_sent( string $action, array $expected ): void {
+		$this->assertEqualsCanonicalizing( array_map( static fn( string $id ): string => "cloud {$action} {$id}", $expected ), $this->sent( $action ) );
+	}
+
+	/** @return array<string, array<int, mixed>> 儲存方式 × 哪一筆先執行 × 綁定方式 */
+	public function pairs(): array {
+		return $this->with_storages(
+			[
+				'舊資料，綁著網站的先執行'  => [ true, 0 ],
+				'舊資料，沒有綁定的先執行' => [ true, 1 ],
+				'兩筆都綁著，第一筆先執行' => [ false, 0 ],
+				'兩筆都綁著，第二筆先執行' => [ false, 1 ],
+			]
+		);
+	}
+
+	/** @dataProvider storages */
+	public function test_一筆訂閱多個商品_每站停用與啟用都只送一次( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ self::WPCD, self::CLOUD ], [ 'powercloud', 'wpcd', 'powercloud' ] );
+		$this->end_and_disable( $id );
+		$this->run_all( $id );
+		$this->assertEqualsCanonicalizing( [ 'wpcd stop ' . self::WPCD, 'cloud stop ' . self::CLOUD ], $this->sent( 'stop' ) );
+
+		$this->set_status( $id, 'active' );
+		$this->run_all( $id );
+		$this->assertEqualsCanonicalizing( [ 'wpcd start ' . self::WPCD, 'cloud start ' . self::CLOUD ], $this->sent( 'start' ) );
+		$this->assertSame( [ true, true ], [ $this->open[ self::WPCD ], $this->open[ self::CLOUD ] ] );
+	}
+
+	/** @dataProvider pairs */
+	public function test_兩筆訂閱都結束又都恢復_每站停用與啟用都只送一次( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage = $storage;
+		$pair          = $this->create_pair( $is_old_data );
+		$this->end_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assert_sent( 'stop', [ self::CLOUD, self::CLOUD2 ] );
+		$this->assertSame( [ false, false ], array_values( $this->open ) );
+
+		$this->set_status( $pair[ $first ], 'active' );
+		$this->set_status( $pair[ 1 - $first ], 'active' );
+		$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assert_sent( 'start', [ self::CLOUD, self::CLOUD2 ] );
+		$this->assertSame( [ true, true ], array_values( $this->open ) );
+	}
+
+	/** @dataProvider pairs */
+	public function test_兩筆都結束後只恢復一筆_它的網站會打開( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage = $storage;
+		foreach ( [ self::CLOUD, self::CLOUD2 ] as $index => $site_id ) {
+			$pair = $this->create_pair( $is_old_data );
+			$this->end_both( $pair[ $first ], $pair[ 1 - $first ] );
+			$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+			$this->set_status( $pair[ $index ], 'active' );
+			$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+			$this->assertTrue( $this->open[ $site_id ] );
+
+			// 換下一張訂單；同一個網站不再綁著上一張的訂閱
+			foreach ( $pair as $id ) {
+				\wcs_get_subscription( $id )->delete( true );
+			}
+		}
+	}
+
+	/** @dataProvider pairs */
+	public function test_停用失敗時只有一筆重試_不加倍送出( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage      = $storage;
+		$pair               = $this->create_pair( $is_old_data );
+		$this->stop_replies = [ [ 500, '' ], [ 500, '' ] ];
+		$this->end_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assertCount( 2, $this->sent( 'stop' ) );
+		$this->assertStringContainsString( "訂閱 #{$pair[ $first ]} 正在停用", $this->notes( $pair[ 1 - $first ] ) );
+
+		$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assert_sent( 'stop', [ self::CLOUD, self::CLOUD, self::CLOUD2, self::CLOUD2 ] );
+		$this->assertSame( [ false, false ], array_values( $this->open ) );
+	}
+
+	/** @dataProvider pairs */
+	public function test_重試用完時_等著的另一筆不再重來一輪( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage      = $storage;
+		$pair               = $this->create_pair( $is_old_data );
+		$this->stop_replies = array_fill( 0, 100, [ 500, '' ] );
+		$this->end_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assertCount( 2 * ( 1 + count( SiteDisabler::RETRY_DELAYS ) ), $this->sent( 'stop' ) );
+		foreach ( $pair as $id ) {
+			$this->assertStringContainsString( '請手動處理', $this->notes( $id ) );
+			$this->assertSame( [], $this->pending( self::RETRY, $id ) );
+		}
+		$this->assertSame( 'failed', $this->listed( self::CLOUD )['progress']['step'] );
+	}
+
+	/** @dataProvider pairs */
+	public function test_正在停用的那筆解除綁定或刪除_另一筆接著停用( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage      = $storage;
+		$pair               = $this->create_pair( $is_old_data );
+		$this->stop_replies = [ [ 500, '' ], [ 500, '' ] ];
+		$this->end_both( $pair[ $first ], $pair[ 1 - $first ] );
+		if ( $is_old_data ) {
+			\wcs_get_subscription( $pair[ $first ] )->delete( true );
+		} else {
+			\J7\PowerPartner\ShopSubscription::change_linked_site_ids( $pair[ $first ], [] );
+		}
+		$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assert_sent( 'stop', [ self::CLOUD, self::CLOUD, self::CLOUD2, self::CLOUD2 ] );
+		$this->assertSame( [ false, false ], array_values( $this->open ) );
+	}
+
+	/** @dataProvider pairs */
+	public function test_停用處理中等著的那筆恢復_它的網站會打開( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage = $storage;
+		$pair          = $this->create_pair( $is_old_data );
+		$this->end_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assertCount( 2, $this->jobs );
+		$this->set_status( $pair[ 1 - $first ], 'active' );
+		$this->run_both( $pair[ $first ], $pair[ 1 - $first ] );
+		$this->assertTrue( $this->open[ 1 === $first ? self::CLOUD : self::CLOUD2 ] );
+	}
+
+	/** @dataProvider pairs */
+	public function test_送出停用的期間另一筆同時執行_不重複送出( string $storage, bool $is_old_data, int $first ): void {
+		$this->storage = $storage;
+		$pair          = $this->create_pair( $is_old_data );
+		$this->set_status( $pair[0], 'cancelled' );
+		$this->set_status( $pair[1], 'cancelled' );
+		$this->during( 'stop ' . self::CLOUD, fn() => SiteDisabler::disable_all( \wcs_get_subscription( $pair[ 1 - $first ] ), [ self::CLOUD, self::CLOUD2 ] ) );
+		$this->run_pending( DisableSiteScheduler::get_hook(), $pair[ $first ] );
+		$this->run_both( $pair[0], $pair[1] );
+		$this->assert_sent( 'stop', [ self::CLOUD, self::CLOUD2 ] );
+		$this->assertSame( [ false, false ], array_values( $this->open ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_舊架構逾時_兩筆綁同一站也只送一次( string $storage ): void {
+		$this->storage    = $storage;
+		$this->late_reply = [ 504, '' ];
+		$first            = $this->create_subscription( [ self::WPCD ] );
+		$second           = $this->create_subscription( [ self::WPCD ] );
+		$this->end_both( $first, $second );
+		$this->run_both( $first, $second );
+		$this->assertCount( 1, $this->sent( 'stop' ) );
+		$this->assertFalse( $this->open[ self::WPCD ] );
+	}
+
+	/** @dataProvider storages */
+	public function test_看到網站本來就停著_不蓋掉另一筆停用過的紀錄( string $storage ): void {
+		$this->storage = $storage;
+		$first         = $this->create_subscription( [ self::WPCD ] );
+		$this->end_and_disable( $first );
+		// 停用後才綁上、又結束的另一筆
+		$second = $this->create_subscription( [ self::WPCD ] );
+		$this->end_and_disable( $second );
+		$this->assertCount( 1, $this->sent( 'stop' ) );
+
+		$this->set_status( $first, 'active' );
+		$this->run_both( $first, $second );
+		$this->assertTrue( $this->open[ self::WPCD ] );
+	}
 }

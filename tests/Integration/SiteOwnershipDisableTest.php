@@ -1049,4 +1049,24 @@ class SiteOwnershipDisableTest extends TestCase {
 		sort( $items );
 		return $items;
 	}
+
+	/** @dataProvider storages */
+	public function test_一筆訂閱多個商品_新舊架構混合時每站只送一次( string $storage ): void {
+		$this->storage = $storage;
+		$sites         = [ self::X, '5001' ];
+		$id            = $this->create_subscription( $sites );
+		$order         = \wcs_get_subscription( $id )->get_parent();
+		foreach ( [ 'wpcd', 'powercloud' ] as $host_type ) {
+			$product_id = $this->create_subscription_product();
+			\wp_set_object_terms( $product_id, 'subscription', 'product_type' );
+			\update_post_meta( $product_id, LinkedSites::HOST_TYPE_FIELD_NAME, $host_type );
+			$order->add_product( \wc_get_product( $product_id ) );
+		}
+		$order->save();
+
+		$this->cancel( $id );
+		$this->assertEqualsCanonicalizing( [ 'stop ' . self::X, 'stop 5001' ], $this->requests );
+		$this->recover( $id );
+		$this->assertEqualsCanonicalizing( [ 'start ' . self::X, 'start 5001' ], $this->requests );
+	}
 }
