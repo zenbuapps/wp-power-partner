@@ -36,15 +36,16 @@ final class SiteStatusApi {
 	 */
 	public function register_routes(): void {
 		$routes = [
-			'site-subscriptions' => [ $this, 'get_site_subscriptions_callback' ],
-			'ended-sites'        => [ $this, 'get_ended_sites_callback' ],
+			'site-subscriptions'        => [ 'GET', [ $this, 'get_site_subscriptions_callback' ] ],
+			'ended-sites'               => [ 'GET', [ $this, 'get_ended_sites_callback' ] ],
+			'site-disable-retry/cancel' => [ 'POST', [ $this, 'post_cancel_retry_callback' ] ],
 		];
-		foreach ( $routes as $path => $callback ) {
+		foreach ( $routes as $path => [ $method, $callback ] ) {
 			\register_rest_route(
 				Plugin::$kebab,
 				$path,
 				[
-					'methods'             => 'GET',
+					'methods'             => $method,
 					'callback'            => $callback,
 					'permission_callback' => static fn(): bool => \current_user_can( 'manage_options' ),
 				]
@@ -104,6 +105,22 @@ final class SiteStatusApi {
 		}
 
 		return new \WP_REST_Response( [ 'site_ids' => array_values( array_diff( $site_ids, $grace ) ) ], 200 );
+	}
+
+	/**
+	 * 取消這個網站的自動停用重試
+	 *
+	 * 後台新架構的啟用由瀏覽器直接呼叫主機端，要另外告訴本站，重試才不會把剛打開的網站停掉。
+	 *
+	 * @param \WP_REST_Request $request site_id 網站 id
+	 * @return \WP_REST_Response
+	 */
+	public function post_cancel_retry_callback( \WP_REST_Request $request ): \WP_REST_Response {
+		$site_id = $request->get_param( 'site_id' );
+		if ( is_string( $site_id ) && '' !== $site_id ) {
+			SiteDisabler::on_manual_toggle( $site_id );
+		}
+		return new \WP_REST_Response( [ 'success' => true ], 200 );
 	}
 
 	/**

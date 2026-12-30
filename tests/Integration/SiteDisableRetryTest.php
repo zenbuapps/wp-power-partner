@@ -599,6 +599,29 @@ class SiteDisableRetryTest extends TestCase {
 		$this->assertSame( [ self::WPCD ], $this->stops );
 	}
 
+	/** @dataProvider storages */
+	public function test_後台啟用新架構網站後取消重試_只有管理員可以( string $storage ): void {
+		$this->storage       = $storage;
+		$this->stop_response = [ 409, '' ];
+		$id                  = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $id );
+		$cancel = static function (): int {
+			$request = new \WP_REST_Request( 'POST', '/power-partner/site-disable-retry/cancel' );
+			$request->set_body_params( [ 'site_id' => self::CLOUD ] );
+			return \rest_do_request( $request )->get_status();
+		};
+
+		$admin_id = \get_current_user_id();
+		\wp_set_current_user( $this->customer_id );
+		$this->assertSame( 403, $cancel() );
+		$this->assertCount( 1, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+
+		\wp_set_current_user( $admin_id );
+		$this->assertSame( 200, $cancel() );
+		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertSame( SiteDisabler::STEP_DONE, $this->state( $id, self::CLOUD )['step'] );
+	}
+
 	public function test_同一張訂單有兩個商品時每個網站只停一次(): void {
 		$id    = $this->create_subscription( [ self::WPCD, self::CLOUD ] );
 		$order = \wcs_get_subscription( $id )->get_parent();

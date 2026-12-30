@@ -55,6 +55,7 @@ import {
 } from '@/components/DomainChange'
 import {
 	fetchAllPages,
+	cancelDisableRetry,
 	fetchEndedSiteIds,
 	getPowercloudOpenState,
 	isWpcdSiteId,
@@ -263,7 +264,9 @@ const PowercloudContent = () => {
 
 	const { mutate: startWebsite } = useMutation({
 		mutationFn: (id: string) => {
-			return powerCloudInstance.patch(`/wordpress/${id}/start`)
+			return cancelDisableRetry(id).then(() =>
+				powerCloudInstance.patch(`/wordpress/${id}/start`)
+			)
 		},
 	})
 
