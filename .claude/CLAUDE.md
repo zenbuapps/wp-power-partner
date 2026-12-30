@@ -205,7 +205,6 @@ PowerCloud API key 儲存方式:
 | POST | `/powercloud/sites/{id}/start`、`/stop` | 已登入 | 啟動 / 停止自己的站台，不是自己的回 403 `not_owner` |
 | POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 46） |
 | POST | `/powercloud/sites/{id}/domain-check` | 已登入 | `{domain}` 換網域前檢查自己站台的新網域指到哪裡，回 `{records: {a}, expectedIp, available}`。每人 10 分鐘 10 次，超過回 429；查不到結果回 502（常見陷阱 48） |
-| POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 46） |
 | POST | `/powercloud/sites/{id}/domain-failure/dismiss` | 已登入 | 關閉自己站台的「網域變更失敗」提示 |
 | GET | `/site-subscriptions` | `manage_options` | `site_ids[]`（最多 100 個）對應的訂閱：`{subscriptions, active, ended, disable_at, progress}`，`progress` 是未完成的停用或重新打開 `{step, reason, next_at}`，以網站 id 為 key（常見陷阱 49） |
 | POST | `/site-disable-retry/cancel` | `manage_options` | `{site_id}` 取消這個網站的自動停用與自動打開，後台啟用或停止新架構網站前呼叫；回 `token`（1 小時有效）供啟用失敗時還原（常見陷阱 50） |
