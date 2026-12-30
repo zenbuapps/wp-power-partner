@@ -405,6 +405,10 @@ class LcOrderStorageTest extends TestCase {
 		$this->storage = $storage;
 		$id            = $this->create_subscription( [ '101' ] );
 		$this->transition( $id, [ 'cancelled' ] );
+		// WCS 丟垃圾桶時會記下丟棄前的狀態
+		$subscription = $this->subscription( $id );
+		$subscription->update_meta_data( '_wp_trash_meta_status', 'wc-cancelled' );
+		$subscription->save();
 		$this->force_status( $id, 'trash' );
 
 		$this->transition( $id, [ 'RUN' ] );

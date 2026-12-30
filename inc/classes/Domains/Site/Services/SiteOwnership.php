@@ -1,0 +1,188 @@
+<?php
+
+declare(strict_types=1);
+
+namespace J7\PowerPartner\Domains\Site\Services;
+
+use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
+use J7\PowerPartner\Product\DataTabs\LinkedLC;
+use J7\PowerPartner\Product\DataTabs\LinkedSites;
+use J7\PowerPartner\Product\SiteSync;
+
+/**
+ * 同一張訂單拆成多筆訂閱時（WCS 混合結帳、訂閱切換），判斷網站屬於哪一筆
+ *
+ * 舊版把整張訂單的網站都綁在第一筆訂閱，綁定紀錄本身不能當作歸屬依據。
+ * 依據是訂單項目：開站紀錄 → 訂單項目 → 目前含有同一個商品的唯一一筆訂閱。
+ * 任何一步無法確定就回 null，呼叫端必須保守處理。
+ */
+abstract class SiteOwnership {
+
+	/**
+	 * 現在不可以停用這個網站的原因
+	 *
+	 * @param \WC_Subscription $subscription 已結束的訂閱
+	 * @param string           $site_id      網站 id
+	 * @return string|null null 代表可以停用
+	 */
+	public static function get_keep_reason( \WC_Subscription $subscription, string $site_id ): string|null {
+		$bound_ids = LiveBinding::find_others( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id, $subscription->get_id() );
+		if ( null === $bound_ids ) {
+			return '無法確認是否綁在其他訂閱';
+		}
+		if ( $bound_ids ) {
+			return '仍綁在其他有效訂閱 #' . implode( '、#', $bound_ids );
+		}
+
+		$sibling_ids = LiveBinding::find_sibling_ids( $subscription );
+		if ( null === $sibling_ids ) {
+			return '無法確認同一張訂單是否還有其他訂閱';
+		}
+		$live_ids = LiveBinding::filter_live( $sibling_ids );
+		if ( ! $live_ids ) {
+			return null;
+		}
+
+		$parent_order = $subscription->get_parent();
+		$owner_id     = $parent_order instanceof \WC_Order ? self::get_site_owner_id( $parent_order, $site_id, [ $subscription->get_id(), ...$sibling_ids ] ) : null;
+		if ( null === $owner_id ) {
+			return '同一張訂單還有其他有效訂閱 #' . implode( '、#', $live_ids ) . '，無法判斷網站屬於哪一筆；這些訂閱都結束後如需停用，請手動處理';
+		}
+
+		return in_array( $owner_id, $live_ids, true ) ? "屬於同一張訂單的其他有效訂閱 #{$owner_id}" : null;
+	}
+
+	/**
+	 * 授權碼不可停用的原因：同一張訂單還有其他有效訂閱，而且授權碼可能屬於那一筆的商品
+	 *
+	 * 每筆訂閱都會為整張訂單的商品建立授權碼，本站只存授權碼 id，分不出是哪個商品的。
+	 *
+	 * @param \WC_Subscription $subscription 已結束的訂閱
+	 * @return string|null null 代表可以停用
+	 */
+	public static function get_license_keep_reason( \WC_Subscription $subscription ): string|null {
+		$sibling_ids = LiveBinding::find_sibling_ids( $subscription );
+		if ( null === $sibling_ids ) {
+			return '無法確認同一張訂單是否還有其他訂閱';
+		}
+		$live_ids     = LiveBinding::filter_live( $sibling_ids );
+		$parent_order = $subscription->get_parent();
+		if ( ! $live_ids || ! $parent_order instanceof \WC_Order ) {
+			return null;
+		}
+
+		$subscription_ids = [ $subscription->get_id(), ...$sibling_ids ];
+		foreach ( self::get_line_items( $parent_order ) as $item ) {
+			$has_license = ! $item->get_product() || \get_post_meta( self::get_product_id( $item ), LinkedLC::FIELD_NAME, true );
+			if ( $has_license && self::get_item_owner_id( $item, $subscription_ids ) !== $subscription->get_id() ) {
+				return '同一張訂單還有其他有效訂閱 #' . implode( '、#', $live_ids ) . '，無法判斷屬於哪一筆；這些訂閱都結束後如需停用，請手動處理';
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * 訂單項目所屬的訂閱
+	 *
+	 * @param \WC_Order_Item_Product $item             父訂單的項目
+	 * @param array<int, int>        $subscription_ids 候選的訂閱 id
+	 * @return int|null 剛好一筆訂閱含有這個商品時才回傳，否則 null
+	 */
+	public static function get_item_owner_id( \WC_Order_Item_Product $item, array $subscription_ids ): int|null {
+		$product_id = self::get_product_id( $item );
+		$owner_ids  = [];
+		foreach ( $product_id ? array_unique( $subscription_ids ) : [] as $subscription_id ) {
+			$subscription = \wcs_get_subscription( $subscription_id );
+			if ( ! $subscription instanceof \WC_Subscription ) {
+				return null;
+			}
+			foreach ( self::get_line_items( $subscription ) as $subscription_item ) {
+				if ( self::get_product_id( $subscription_item ) === $product_id ) {
+					$owner_ids[] = $subscription_id;
+					break;
+				}
+			}
+		}
+		return 1 === count( $owner_ids ) ? $owner_ids[0] : null;
+	}
+
+	/**
+	 * 網站所屬的訂閱
+	 *
+	 * @param \WC_Order       $parent_order     開站的父訂單
+	 * @param string          $site_id          網站 id
+	 * @param array<int, int> $subscription_ids 候選的訂閱 id
+	 * @return int|null 無法確定時為 null
+	 */
+	public static function get_site_owner_id( \WC_Order $parent_order, string $site_id, array $subscription_ids ): int|null {
+		$recorded   = [];
+		$site_items = [];
+		foreach ( self::get_line_items( $parent_order ) as $item ) {
+			if ( ! self::may_have_site( $item ) ) {
+				continue;
+			}
+			$recorded_id = self::get_recorded_site_id( $item );
+			if ( $recorded_id === $site_id ) {
+				$recorded[] = $item;
+			}
+			// WPCD 的網站 id（數字）不會記在訂單項目上，已經記著 PowerCloud 網站的項目可以排除
+			if ( '' === $recorded_id || ! ctype_digit( $site_id ) ) {
+				$site_items[] = $item;
+			}
+		}
+
+		if ( $recorded ) {
+			return 1 === count( $recorded ) ? self::get_item_owner_id( $recorded[0], $subscription_ids ) : null;
+		}
+
+		// 沒有逐項紀錄：所有可能開過站的商品都屬於同一筆訂閱時才能確定
+		$owner_ids = array_unique( array_map( static fn( $item ): int => self::get_item_owner_id( $item, $subscription_ids ) ?? 0, $site_items ) );
+		return 1 === count( $owner_ids ) && reset( $owner_ids ) ? (int) reset( $owner_ids ) : null;
+	}
+
+	/**
+	 * 訂單項目開站紀錄裡的 PowerCloud websiteId
+	 *
+	 * 舊版會把整張訂單累積的回應都寫進每個項目，項目自己的那一筆是最後一筆。
+	 *
+	 * @param \WC_Order_Item_Product $item 父訂單的項目
+	 * @return string 沒有紀錄時為空字串
+	 */
+	public static function get_recorded_site_id( \WC_Order_Item_Product $item ): string {
+		$raw       = $item->get_meta( SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY );
+		$responses = is_string( $raw ) ? json_decode( $raw, true ) : null;
+		$response  = is_array( $responses ) ? end( $responses ) : null;
+		$data      = is_array( $response ) ? ( $response['data'] ?? null ) : null;
+		$site_id   = is_array( $data ) ? ( $data['websiteId'] ?? '' ) : '';
+		return is_scalar( $site_id ) ? (string) $site_id : '';
+	}
+
+	/**
+	 * 這個項目是否可能開過站；商品已刪除、無從得知時視為可能
+	 *
+	 * @param \WC_Order_Item_Product $item 父訂單的項目
+	 * @return bool
+	 */
+	private static function may_have_site( \WC_Order_Item_Product $item ): bool {
+		if ( ! $item->get_product() || $item->get_meta( SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY ) || $item->get_meta( SiteSync::SITE_SYNC_DONE_META_KEY ) ) {
+			return true;
+		}
+		return (bool) \get_post_meta( self::get_product_id( $item ), LinkedSites::LINKED_SITE_FIELD_NAME, true );
+	}
+
+	/**
+	 * @param \WC_Order_Item_Product $item 訂單或訂閱的項目
+	 * @return int 可變商品回傳 variation id
+	 */
+	private static function get_product_id( \WC_Order_Item_Product $item ): int {
+		return $item->get_variation_id() ?: $item->get_product_id();
+	}
+
+	/**
+	 * @param \WC_Abstract_Order $order 訂單或訂閱
+	 * @return array<int, \WC_Order_Item_Product>
+	 */
+	public static function get_line_items( \WC_Abstract_Order $order ): array {
+		return array_values( array_filter( $order->get_items(), static fn( $item ): bool => $item instanceof \WC_Order_Item_Product ) );
+	}
+}

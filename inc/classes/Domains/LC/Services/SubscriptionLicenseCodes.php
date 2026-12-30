@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace J7\PowerPartner\Domains\LC\Services;
 
+use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
 use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 
@@ -70,10 +71,15 @@ abstract class SubscriptionLicenseCodes {
 	 * @return array{expire: array<int, string>, keep: array<int, string>} keep 是逐筆的保留說明
 	 */
 	public static function partition_expirable( \WC_Subscription $subscription, array $lc_ids ): array {
-		$expire = [];
-		$keep   = [];
+		$expire        = [];
+		$keep          = [];
+		$shared_reason = SiteOwnership::get_license_keep_reason( $subscription );
 		foreach ( self::only_bound( $subscription, $lc_ids ) as $lc_id ) {
 			$other_ids = LiveBinding::find_others( self::META_KEY, $lc_id, $subscription->get_id() );
+			if ( [] === $other_ids && null !== $shared_reason ) {
+				$keep[] = "#{$lc_id}（{$shared_reason}）";
+				continue;
+			}
 			if ( [] === $other_ids ) {
 				$expire[] = $lc_id;
 				continue;

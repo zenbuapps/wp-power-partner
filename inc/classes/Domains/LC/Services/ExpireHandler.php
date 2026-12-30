@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace J7\PowerPartner\Domains\LC\Services;
 
 use J7\Powerhouse\Domains\AsSchedulerHandler\Shared\Base;
-use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 use J7\PowerPartner\Domains\Cloud\Services\CloudClient as CloudApi;
 use J7\PowerPartner\Domains\LC\Core\LifeCycle;
+use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\WpUtils\Classes\General;
 use J7\WpUtils\Classes\WP;
 
@@ -71,10 +71,9 @@ final class ExpireHandler extends Base {
 			return;
 		}
 
-		// 排程到執行之間隔了 4 小時，再確認一次狀態；垃圾桶是取消之後才進去的
-		$status = $subscription->get_status();
-		if ( ! in_array( $status, [ Status::CANCELLED->value, Status::EXPIRED->value, 'trash' ], true ) ) {
-			$subscription->add_order_note( '未停用授權碼：訂閱目前不是已取消或已過期（' . \wcs_get_subscription_status_name( $status ) . '）' );
+		// 排程到執行之間隔了 4 小時，再確認一次狀態
+		if ( ! LiveBinding::is_ended( $subscription ) ) {
+			$subscription->add_order_note( '未停用授權碼：訂閱目前不是已取消或已過期（' . \wcs_get_subscription_status_name( $subscription->get_status() ) . '）' );
 			return;
 		}
 
