@@ -122,7 +122,7 @@ class SiteDisableRoutingTest extends TestCase {
 		$subscription = \wcs_create_subscription(
 			[
 				'order_id'         => $order->get_id(),
-				'status'           => 'active',
+				'status'           => 'cancelled',
 				'billing_period'   => 'month',
 				'billing_interval' => 1,
 				'customer_id'      => $customer_id,

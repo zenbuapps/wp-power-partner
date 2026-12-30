@@ -127,10 +127,11 @@ components:
       type: object
       properties:
         id:
-          type: string
+          type: integer
+          description: 訂閱 id，一律為整數（舊版原樣回傳查詢字串，是字串）
         time:
           type: integer
-          description: UNIX timestamp of next payment
+          description: UNIX timestamp of next payment，沒有下次付款日時為 0
 
     GenericResponse:
       type: object

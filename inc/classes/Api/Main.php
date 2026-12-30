@@ -6,9 +6,11 @@ namespace J7\PowerPartner\Api;
 
 use J7\PowerPartner\Plugin;
 use J7\PowerPartner\Api\Fetch;
+use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
 use J7\PowerPartner\Domains\Email\Core\SubscriptionEmailHooks as EmailService;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\ShopSubscription;
+use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 use J7\WpUtils\Classes\WP;
 
 /**
@@ -245,6 +247,10 @@ final class Main
 
 				$new_site_id = $body_params['NEW_SITE_ID'] ?? null;
 				if ($subscription && $new_site_id) {
+					// 回調沒有帶訂閱或商品；一張訂單有多筆訂閱時，能確定歸屬才換成那一筆，否則維持第一筆
+					$owner_id     = count($subscriptions) > 1 ? SiteOwnership::get_site_owner_id($order, (string) $new_site_id, array_map('intval', array_keys($subscriptions))) : null;
+					$subscription = $subscriptions[ $owner_id ?? 0 ] ?? $subscription;
+
 					/**
 					 * Issue #23：把 WPCD 的站台網址落地到訂閱上。
 					 *
@@ -413,6 +419,10 @@ final class Main
 			WP::include_required_params($params, ['user_id']);
 			$user_id = $params['user_id'] ?? 0;
 
+			if (SubscriptionUtils::is_hpos()) {
+				return self::subscriptions_response(self::get_hpos_subscriptions(is_numeric($user_id) ? (int) $user_id : 0));
+			}
+
 			$subscriptions = \get_posts(
 				[
 					'numberposts' => -1,
@@ -436,13 +446,7 @@ final class Main
 				$subscriptions
 			);
 
-			$response = new \WP_REST_Response($formatted_subscriptions);
-
-			// set pagination in header
-			$response->header('X-WP-Total', (string) count($formatted_subscriptions));
-			$response->header('X-WP-TotalPages', '1');
-
-			return $response;
+			return self::subscriptions_response($formatted_subscriptions);
 		} catch (\Throwable $th) {
 			return new \WP_REST_Response(
 				[
@@ -455,8 +459,67 @@ final class Main
 	}
 
 	/**
+	 * HPOS 下列出用戶的訂閱：關閉同步時 posts 表沒有訂閱，get_posts 查不到
+	 *
+	 * @param int $user_id 用戶 id
+	 * @return array<int, array<string, mixed>>
+	 */
+	private static function get_hpos_subscriptions( int $user_id ): array {
+		if ($user_id <= 0) {
+			return [];
+		}
+
+		/** @var array<int, int> $ids return => ids 時回傳的是 id 陣列 */
+		$ids = \wc_get_orders(
+			[
+				'type'        => ShopSubscription::POST_TYPE,
+				'customer_id' => $user_id,
+				'status'      => [ 'wc-on-hold', 'wc-active', 'wc-pending', 'wc-expired', 'wc-pending-cancel' ],
+				'limit'       => -1,
+				'return'      => 'ids',
+				'orderby'     => 'date',
+				'order'       => 'DESC',
+			]
+		);
+
+		$subscriptions = [];
+		foreach ($ids as $id) {
+			$subscription = \wcs_get_subscription($id);
+			if (! $subscription) {
+				continue;
+			}
+			$date            = $subscription->get_date_created()?->date('Y-m-d H:i:s') ?? '';
+			$post            = \get_post($id);
+			$subscriptions[] = [
+				'id'              => (string) $id,
+				'status'          => 'wc-' . $subscription->get_status(),
+				'post_title'      => $post instanceof \WP_Post && ShopSubscription::POST_TYPE === $post->post_type && '' !== $post->post_title ? $post->post_title : "訂閱 – {$date}",
+				'post_date'       => $date,
+				'linked_site_ids' => array_values(ShopSubscription::get_linked_site_ids($id)),
+			];
+		}
+		return $subscriptions;
+	}
+
+	/**
+	 * GET /subscriptions 的回應，分頁資訊放在 header
+	 *
+	 * @param array<int, array<string, mixed>> $subscriptions 訂閱
+	 * @return \WP_REST_Response
+	 */
+	private static function subscriptions_response( array $subscriptions ): \WP_REST_Response {
+		$response = new \WP_REST_Response($subscriptions);
+		$response->header('X-WP-Total', (string) count($subscriptions));
+		$response->header('X-WP-TotalPages', '1');
+		return $response;
+	}
+
+	/**
 	 * Post change subscription callback
 	 * 將網站綁定到指定的訂閱(還有上層訂單)上
+	 *
+	 * linked_site_ids 是「完整清單」，會取代訂閱原本綁定的網站（「變更客戶」視窗列出全部網站供增減）。
+	 * 帶 mode=append 時只加入 site_id、保留原本已綁的網站，忽略 linked_site_ids（issue #60）。
 	 *
 	 * @param \WP_REST_Request $request Request.
 	 * @return \WP_REST_Response
@@ -484,6 +547,18 @@ final class Main
 					[
 						'status'  => 500,
 						'message' => 'subscription has no parent order',
+					]
+				);
+			}
+
+			if ('append' === ($body_params['mode'] ?? '')) {
+				$site_id    = is_scalar($site_id) ? (string) $site_id : '';
+				$is_success = '' !== $site_id && ShopSubscription::append_linked_site_id($subscription->get_id(), $site_id);
+
+				return \rest_ensure_response(
+					[
+						'status'  => $is_success ? 200 : 500,
+						'message' => $is_success ? "bind site {$site_id} to subscription {$subscription->get_id()} success" : 'bind site fail',
 					]
 				);
 			}
@@ -592,16 +667,7 @@ final class Main
 		$apps = [];
 
 		foreach ($app_ids as $app_id) {
-			$args = [
-				'post_type'      => ShopSubscription::POST_TYPE,
-				'posts_per_page' => -1,
-				'post_status'    => 'any',
-				'fields'         => 'ids',
-				'meta_key'       => SiteSync::LINKED_SITE_IDS_META_KEY,
-				'meta_value'     => $app_id,
-			];
-
-			$subscription_ids = \get_posts($args);
+			$subscription_ids = SubscriptionUtils::find_ids_by_meta(SiteSync::LINKED_SITE_IDS_META_KEY, is_scalar($app_id) ? (string) $app_id : '');
 
 			$apps[] = [
 				'app_id'           => (string) $app_id,

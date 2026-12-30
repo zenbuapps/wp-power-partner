@@ -283,6 +283,8 @@ class LcCloudResponseTest extends TestCase {
 		$this->skip_if_no_subscriptions();
 		$this->given_dealer();
 		$subscription = $this->create_subscription();
+		\add_post_meta( $subscription->get_id(), 'lc_id', '101' );
+		$subscription->update_status( 'cancelled' );
 		$this->routes['POST license-codes/expire'] = $this->by_mode( $this->error( 403, 'not_owner' ), [ 200, [ 'status' => 200 ] ] );
 
 		ExpireHandler::action_callback(
@@ -381,6 +383,8 @@ class LcCloudResponseTest extends TestCase {
 	public function test_停用收到非2xx時寫失敗備註(): void {
 		$this->skip_if_no_subscriptions();
 		$subscription = $this->create_subscription();
+		\add_post_meta( $subscription->get_id(), 'lc_id', '101' );
+		$subscription->update_status( 'cancelled' );
 		$this->routes['POST license-codes/expire'] = [ 500, [ 'message' => 'boom' ] ];
 
 		ExpireHandler::action_callback(
