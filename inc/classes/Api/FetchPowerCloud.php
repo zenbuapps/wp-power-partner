@@ -399,7 +399,7 @@ abstract class FetchPowerCloud
 	 *
 	 * @param string $user_id    當前用戶 ID
 	 * @param string $website_id 網站 ID
-	 * @return array{status: string, action: string, request_id: string, error: string}|null 查不到時為 null；action 是進行中的操作，沒有時為空字串
+	 * @return array{status: string, action: string, request_id: string, error: string, suspended: bool}|null 查不到時為 null；action 是進行中的操作，沒有時為空字串
 	 */
 	public static function fetch_website_state( string $user_id, string $website_id ): ?array
 	{
@@ -424,6 +424,8 @@ abstract class FetchPowerCloud
 			'action'     => $text('pendingAction'),
 			'request_id' => $text('pendingRequestId'),
 			'error'      => $text('lastActionError'),
+			// 試用到期未付款而停用
+			'suspended'  => !empty($site['suspendedAt']),
 		];
 	}
 

@@ -7,6 +7,7 @@ namespace J7\PowerPartner\Domains\Site\Core;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
 use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
 use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
+use J7\PowerPartner\Domains\Site\Services\SiteState;
 use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Plugin;
@@ -23,6 +24,12 @@ final class SiteStatusApi {
 
 	/** @var int 一次最多查幾個網站（列表每頁最多 100 筆） */
 	const MAX_SITE_IDS = 100;
+
+	/** 訂閱已結束，停用還沒完成 */
+	private const STOP_STEPS = [ SiteState::STEP_VERIFYING, SiteState::STEP_RETRYING, SiteState::STEP_FAILED ];
+
+	/** 訂閱仍有效，網站還沒打開 */
+	private const START_STEPS = [ SiteState::STEP_STARTING, SiteState::STEP_START_FAILED ];
 
 	/** Constructor */
 	public function __construct() {
@@ -180,36 +187,36 @@ final class SiteStatusApi {
 	 *
 	 * @param string                  $site_id       網站 id
 	 * @param array<\WC_Subscription> $subscriptions 綁定這個網站的訂閱
-	 * @return array{subscriptions: array<int, array{id: int, status: string, customer: string}>, ended: bool, disable_at: string|null, progress: array{step: string, reason: string, next_at: string|null}|null}
+	 * @return array{subscriptions: array<int, array{id: int, status: string, customer: string}>, ended: bool, active: bool, disable_at: string|null, progress: array{step: string, reason: string, next_at: string|null}|null}
 	 */
 	private static function describe( string $site_id, array $subscriptions ): array {
 		$ended      = self::is_ended( $site_id, $subscriptions );
 		$disable_at = [];
 		$progress   = null;
+		$is_active  = false;
 		$rows       = [];
 
 		foreach ( $subscriptions as $subscription ) {
-			$rows[] = [
+			$rows[]    = [
 				'id'       => $subscription->get_id(),
 				'status'   => (string) \wcs_get_subscription_status_name( $subscription->get_status() ),
 				'customer' => trim( $subscription->get_formatted_billing_full_name() ) ?: ( \get_userdata( $subscription->get_customer_id() )->display_name ?? '' ),
 			];
-			if ( ! $ended ) {
-				continue;
+			$is_active = $is_active || in_array( $subscription->get_status(), [ 'active', 'pending-cancel' ], true );
+			$state     = SiteState::get( $subscription, $site_id );
+			if ( $state && in_array( $state['step'], $ended ? self::STOP_STEPS : self::START_STEPS, true ) ) {
+				$progress ??= $state;
 			}
-			$scheduled = \as_next_scheduled_action( DisableSiteScheduler::get_hook(), [ [ 'subscription_id' => $subscription->get_id() ] ] );
+			$scheduled = $ended ? \as_next_scheduled_action( DisableSiteScheduler::get_hook(), [ [ 'subscription_id' => $subscription->get_id() ] ] ) : false;
 			if ( is_int( $scheduled ) ) {
 				$disable_at[] = $scheduled;
-			}
-			$state = SiteDisabler::get_state( $subscription, $site_id );
-			if ( $state && SiteDisabler::STEP_DONE !== $state['step'] ) {
-				$progress ??= $state;
 			}
 		}
 
 		return [
 			'subscriptions' => $rows,
 			'ended'         => $ended,
+			'active'        => $is_active,
 			'disable_at'    => $disable_at ? self::format( min( $disable_at ) ) : null,
 			'progress'      => $progress ? [
 				'step'    => $progress['step'],

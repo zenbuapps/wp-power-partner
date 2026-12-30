@@ -68,14 +68,14 @@ Customer buys subscription
          │
          │  (N days later via ActionScheduler)
          │
-  [ASYNC] disable_site_hook ──────────── FetchPowerCloud::disable_site() OR Fetch::disable_site()
+  [ASYNC] disable_site_hook ──────────── SiteDisabler::disable_all()（逐站，失敗重試）
 
          │
          │  (customer pays, subscription recovers)
          │
   SUBSCRIPTION_SUCCESS ───────────┬──── DisableHooks::cancel_disable_site_schedule()
                                    ├──── DisableHooks::restart_all_stopped_sites_scheduler()
-                                   │         └── Fetch::enable_site() / FetchPowerCloud::enable_site()
+                                   │         └── SiteStarter::restart()（只打開因訂閱結束而停的站）
                                    └──── LC\LifeCycle::subscription_success()
                                              └── ExpireHandler::unschedule()
                                              └── CloudClient: license-codes/recover
@@ -118,8 +118,11 @@ Customer buys subscription
 ### `Domains\Site`
 管理網站停用/恢復排程。
 
-- **`Core\DisableHooks`** — Singleton。`SUBSCRIPTION_FAILED` → 排程停用；`SUBSCRIPTION_SUCCESS` → 取消排程 + 重新啟用。重新啟用時逐站以 `LinkedSites::resolve_host_type()` 判斷架構（與停用對齊），WPCD / PowerCloud 啟用失敗（非 2xx / WP_Error）時皆寫入「重新啟用網站失敗」訂單備註 + error log（issue #18）。
-- **`Services\DisableSiteScheduler`** — ActionScheduler 包裝。args 包含 `{subscription_id}`。停用時**逐站**以 `LinkedSites::resolve_host_type($product_host_type, $site_id)` 判斷架構（**純數字 site id 一律 WPCD，覆寫產品 host_type；非純數字 UUID 才參考明確 host_type，空值預設 PowerCloud**），不靠產品欄位覆寫 id 格式（issue #18；#38621：產品被誤設 powercloud 但站是數字 WPCD id → PowerCloud 回 400 "uuid is expected"）。執行當下先複查訂閱仍是已結束，再逐站以 `SiteOwnership::get_keep_reason()` 確認沒有綁在其他有效訂閱、也不屬於同一張訂單的其他有效訂閱，否則保留並寫備註；綁定已被明確清空的訂閱不退回原始開站紀錄，只在備註列出需手動處理的網站（CLAUDE.md 常見陷阱 44、45）。WPCD 與 PowerCloud 路徑皆依回傳值寫入「已停用網站」或「停用網站失敗」訂單備註（issue #13 / #18：API 失敗不再被誤記為成功）。
+- **`Core\DisableHooks`** — Singleton。`SUBSCRIPTION_FAILED` → 排程停用；`SUBSCRIPTION_SUCCESS` → 取消排程 + 重新啟用。重新打開交給 `SiteStarter`；訂閱離開已結束狀態時先以 `adopt_old_stops()` 替更新前停的站補紀錄。
+- **`Services\DisableSiteScheduler`** — ActionScheduler 包裝。args 包含 `{subscription_id}`。`get_sites()` 列出訂閱要處理的網站 id，停用與恢復共用；綁定已被明確清空的訂閱不退回原始開站紀錄，只在備註列出需手動處理的網站（CLAUDE.md 常見陷阱 44、45）。
+- **`Services\SiteDisabler`** / **`SiteStarter`** — Abstract。停用、恢復後重新打開，都有有限次重試，規則見 CLAUDE.md 常見陷阱 50。
+- **`Services\SiteHost`** — Abstract。兩種架構統一的 `find()` / `stop()` / `start()`，架構由網站編號判斷（CLAUDE.md 常見陷阱 13）。
+- **`Services\SiteState`** — Abstract。每站一筆的進度與排程，`reload()` 會清快取後重讀訂閱。
 - **`Services\SiteOwnership`** — Abstract。同一張訂單有多筆訂閱時，判斷網站、授權碼與訂單項目屬於哪一筆；停用、恢復、開站綁定共用。
 
 ### `Domains\LC`（License Codes）

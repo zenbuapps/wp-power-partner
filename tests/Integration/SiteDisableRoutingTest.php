@@ -4,7 +4,7 @@
  *
  * 驗證 DisableSiteScheduler / DisableHooks 以「連結站 id 格式」為架構 ground truth：
  *  - site id 為純數字 → 一定 WPCD（覆寫產品 host_type，含被設成 powercloud 的情形）
- *  - site id 非純數字（UUID）→ 尊重明確 host_type，為空時預設 PowerCloud
+ *  - site id 是 UUID → 一定 PowerCloud；其他格式不送出（issue #62）
  *
  * 核心症狀：舊 WPCD 站（數字 id）停用/啟用時被導去 PowerCloud API（api.wpsite.pro）
  * 而靜默失敗，站照跑、卡照扣。無論產品 host_type 為空（issue #18）或被誤設為
@@ -270,16 +270,16 @@ class SiteDisableRoutingTest extends TestCase {
 	 */
 	public function test_empty_host_type_non_numeric_id_routes_to_powercloud(): void {
 		$this->skip_if_no_subscriptions();
-		$subscription = $this->create_subscription( '', 'wp-abc123' );
+		$subscription = $this->create_subscription( '', '51234a7b-0000-4000-8000-00000000000a' );
 		$this->mock_http( 200 );
 
 		DisableSiteScheduler::action_callback( [ 'subscription_id' => $subscription->get_id() ] );
 
 		$this->assertNotNull( $this->last_request, '應發出 HTTP 請求' );
 		$this->assertStringContainsString(
-			'/wordpress/wp-abc123/stop',
+			'/wordpress/51234a7b-0000-4000-8000-00000000000a/stop',
 			$this->last_request['url'],
-			'空 host_type + 非數字 id 應推斷為 PowerCloud'
+			'空 host_type + UUID 應走 PowerCloud'
 		);
 	}
 
@@ -293,7 +293,7 @@ class SiteDisableRoutingTest extends TestCase {
 	public function test_wpcd_path_writes_success_note_on_2xx(): void {
 		$this->skip_if_no_subscriptions();
 		$subscription = $this->create_subscription( 'wpcd', '1376977' );
-		$this->mock_http( 200 );
+		$this->mock_http( 200, '{"status":200}' );
 
 		DisableSiteScheduler::action_callback( [ 'subscription_id' => $subscription->get_id() ] );
 
@@ -340,7 +340,7 @@ class SiteDisableRoutingTest extends TestCase {
 		$this->skip_if_no_subscriptions();
 		\delete_option( Connect::PARTNER_ID_OPTION_NAME );
 		$subscription = $this->create_subscription( 'wpcd', '1376977' );
-		$this->mock_http( 200 );
+		$this->mock_http( 200, '{"status":200}' );
 
 		DisableSiteScheduler::action_callback( [ 'subscription_id' => $subscription->get_id() ] );
 

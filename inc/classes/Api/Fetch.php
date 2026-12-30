@@ -22,6 +22,12 @@ abstract class Fetch {
 	 */
 	const ALLOWED_TEMPLATE_OPTIONS_FAILURE_TTL = 5 * MINUTE_IN_SECONDS;
 
+	/** @var int 停用、啟用的逾時秒數；雲端做完才回應 */
+	const TOGGLE_SITE_TIMEOUT = 600;
+
+	/** @var array<int, int> 中間的代理伺服器沒等到雲端回應，雲端可能還在做 */
+	private const GATEWAY_ERRORS = [ 502, 503, 504, 520, 521, 522, 523, 524 ];
+
 	/**
 	 * 呼叫 CloudServer（power-partner-server）共用的 request headers
 	 *
@@ -115,7 +121,57 @@ abstract class Fetch {
 	 * @return bool 是否啟用成功（partner_id 為空、連線失敗、雲端回報失敗時回 false）
 	 */
 	public static function enable_site( string $site_id ): bool {
-		return self::toggle_site( 'enable_site', 'v2/enable-site', $site_id )['ok'];
+		return self::request_enable_site( $site_id )['ok'];
+	}
+
+	/**
+	 * 發 API 啟用網站，附上雲端的訊息
+	 *
+	 * @param string $site_id 網站 ID
+	 * @return array{ok: bool, status: int, message: string, unknown: bool} unknown：請求可能已送達，不知道雲端做了沒有
+	 */
+	public static function request_enable_site( string $site_id ): array {
+		return self::toggle_site( 'enable_site', 'v2/enable-site', $site_id );
+	}
+
+	/**
+	 * 查詢 WPCD 網站是否已停用
+	 *
+	 * 雲端沒有查詢單一網站的端點，改查這位經銷商已停用的網站清單。
+	 *
+	 * @param string $site_id 網站 ID
+	 * @return bool|null 查不到時為 null
+	 */
+	public static function is_site_disabled( string $site_id ): ?bool {
+		$partner_id = \get_option( Connect::PARTNER_ID_OPTION_NAME );
+		if ( empty( $partner_id ) ) {
+			return null;
+		}
+
+		$response = CloudClient::instance()->remote_get(
+			'apps',
+			[
+				'user_id'     => $partner_id,
+				'disabled'    => 1,
+				'numberposts' => -1,
+			],
+			[ 'timeout' => 60 ]
+		);
+		$code     = \is_wp_error( $response ) ? 0 : (int) \wp_remote_retrieve_response_code( $response );
+		$body     = 200 === $code ? json_decode( (string) \wp_remote_retrieve_body( $response ), true ) : null;
+		$list     = is_array( $body ) && 200 === (int) ( $body['status'] ?? 0 ) && is_array( $body['data'] ?? null ) ? ( $body['data']['list'] ?? null ) : null;
+		if ( ! is_array( $list ) ) {
+			Plugin::logger(
+				'is_site_disabled 查不到網站狀態',
+				'error',
+				[
+					'site_id'       => $site_id,
+					'response_code' => $code,
+				]
+			);
+			return null;
+		}
+		return in_array( $site_id, array_map( 'strval', array_column( $list, 'ID' ) ), true );
 	}
 
 	/**
@@ -152,7 +208,7 @@ abstract class Fetch {
 				'partner_id' => $partner_id,
 				...$extra,
 			],
-			[ 'timeout' => 600 ]
+			[ 'timeout' => self::TOGGLE_SITE_TIMEOUT ]
 		);
 
 		if ( \is_wp_error( $response ) ) {
@@ -169,11 +225,12 @@ abstract class Fetch {
 			];
 		}
 
-		$status      = (int) \wp_remote_retrieve_response_code( $response );
-		$body        = json_decode( (string) \wp_remote_retrieve_body( $response ), true );
-		$body        = is_array( $body ) ? $body : [];
-		$body_status = is_numeric( $body['status'] ?? null ) ? (int) $body['status'] : 200;
-		if ( $status < 200 || $status >= 300 || $body_status >= 400 ) {
+		$status = (int) \wp_remote_retrieve_response_code( $response );
+		$body   = json_decode( (string) \wp_remote_retrieve_body( $response ), true );
+		$body   = is_array( $body ) ? $body : [];
+		// 各版雲端的正常回應都有 status；沒有的話是維護頁之類，不知道結果
+		$body_status = is_numeric( $body['status'] ?? null ) ? (int) $body['status'] : 0;
+		if ( ! $body_status || $status < 200 || $status >= 300 || $body_status >= 400 ) {
 			Plugin::logger(
 				"{$name} http error",
 				'error',
@@ -187,7 +244,7 @@ abstract class Fetch {
 				'ok'      => false,
 				'status'  => max( $status, $body_status ),
 				'message' => is_string( $body['message'] ?? null ) ? \wp_strip_all_tags( $body['message'] ) : '',
-				'unknown' => 504 === $status,
+				'unknown' => ( $status < 300 && ! $body_status ) || in_array( $status, self::GATEWAY_ERRORS, true ),
 			];
 		}
 
@@ -202,7 +259,7 @@ abstract class Fetch {
 		return [
 			'ok'      => true,
 			'status'  => $status,
-			'message' => '',
+			'message' => is_string( $body['message'] ?? null ) ? \wp_strip_all_tags( $body['message'] ) : '',
 			'unknown' => false,
 		];
 	}

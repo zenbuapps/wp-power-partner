@@ -272,7 +272,9 @@ const PowercloudContent = () => {
 
 	const { mutate: stopWebsite } = useMutation({
 		mutationFn: (id: string) => {
-			return powerCloudInstance.patch(`/wordpress/${id}/stop`)
+			return cancelDisableRetry(id).then(() =>
+				powerCloudInstance.patch(`/wordpress/${id}/stop`)
+			)
 		},
 	})
 

@@ -66,6 +66,7 @@ power-partner/
 │   │   │   └── Services/CustomerSites.php           # 站台歸屬判斷、客戶可見欄位
 │   │   ├── Email/Core/SubscriptionEmailHooks.php    # 訂閱生命週期 → 排程發信
 │   │   ├── Site/Core/DisableHooks.php               # 訂閱失敗 → 停用/恢復網站
+│   │   ├── Site/Services/SiteState,SiteHost,SiteDisabler,SiteStarter  # 停用與重新打開（常見陷阱 50）
 │   │   ├── LC/Core/LifeCycle.php                    # 授權碼 建立/停用/恢復
 │   │   └── Settings/Core/WatchSettingHooks.php      # 設定變更時重新排程
 │   ├── Product/
@@ -161,7 +162,7 @@ PowerCloud API key 儲存方式:
 | `_pp_create_site_responses_item` | order item | JSON: 逐項開站回應 |
 | `pp_linked_site_ids_cleared` | `shop_subscription` | `'1'`：網站綁定已被明確清空（改綁走、解除綁定、後台清空），再次綁定時刪除。有此標記時停用網站不退回讀原始開站紀錄（見常見陷阱 44） |
 | `pp_unlinked_site_ids` | `shop_subscription` | Multi-value：曾綁定、後來解除的網站 id，由 `update_linked_site_ids()` 維護，再次綁定時移除。用來在停用排程的備註列出需手動處理的網站，以及判斷「同單的另一筆已放棄這個網站」。⛔ 不可只憑它停用網站 |
-| `_pp_disable_site_state_{site_id}` | `shop_subscription` | 這次訂閱結束後停用該網站的進度 `{step, failures, reason, next_at, host_type, request_id, seen_at, error}`，`step` 為 `verifying` / `retrying` / `failed` / `done`。一律經 `SiteDisabler` 讀寫（見常見陷阱 50） |
+| `_pp_disable_site_state_{site_id}` | `shop_subscription` | 停用該網站、恢復後重新打開的進度 `{step, failures, reason, next_at, request_id, sent_at, seen_at, error, was_open, is_ours}`，`step` 為 `pending` / `verifying` / `retrying` / `failed` / `done` / `starting` / `start_failed`；`is_ours` 代表網站確定是因這次訂閱結束而停的，恢復時才可自動打開。一律經 `SiteState` 讀寫（見常見陷阱 50） |
 | `is_power_partner_site_sync` | `shop_subscription` | `'1'` 標記為 PP 訂閱 |
 | `lc_id` | `shop_subscription` | Multi-value: 授權碼 IDs。一律經 `LC\Services\SubscriptionLicenseCodes` 讀取（見常見陷阱 43） |
 | `email_payloads_tmp` | `shop_subscription` | 暫存: 延遲發信後刪除。FIFO 佇列，payload 內含兩個內部欄位 `_pp_send_attempts`（重試計數）與 `_pp_sent_email_keys`（已寄達的 email **key**），寄信前都會從 tokens 剝掉（見常見陷阱 18） |
@@ -205,8 +206,8 @@ PowerCloud API key 儲存方式:
 | POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 46） |
 | POST | `/powercloud/sites/{id}/domain-check` | 已登入 | `{domain}` 換網域前檢查自己站台的新網域指到哪裡，回 `{records: {a}, expectedIp, available}`。每人 10 分鐘 10 次，超過回 429；查不到結果回 502（常見陷阱 48） |
 | POST | `/powercloud/sites/{id}/domain-failure/dismiss` | 已登入 | 關閉自己站台的「網域變更失敗」提示 |
-| GET | `/site-subscriptions` | `manage_options` | `site_ids[]`（最多 100 個）對應的訂閱：`{subscriptions, ended, disable_at, progress}`，`progress` 是未完成的停用 `{step, reason, next_at}`，以網站 id 為 key（常見陷阱 49） |
-| POST | `/site-disable-retry/cancel` | `manage_options` | `{site_id}` 取消這個網站的自動停用重試，後台啟用新架構網站前呼叫（常見陷阱 50） |
+| GET | `/site-subscriptions` | `manage_options` | `site_ids[]`（最多 100 個）對應的訂閱：`{subscriptions, active, ended, disable_at, progress}`，`progress` 是未完成的停用或重新打開 `{step, reason, next_at}`，以網站 id 為 key（常見陷阱 49） |
+| POST | `/site-disable-retry/cancel` | `manage_options` | `{site_id}` 取消這個網站的自動停用與自動打開，後台啟用或停止新架構網站前呼叫（常見陷阱 50） |
 | GET | `/ended-sites` | `manage_options` | 綁定的訂閱全部已結束、且不在寬限期內的網站 id；查詢失敗回 500 |
 | GET | `/customers-by-search` | `manage_options` | 搜尋用戶 |
 | GET | `/customers` | 已登入（`is_user_logged_in`） | 以 ID 陣列查詢用戶。3.5.5 起不再 public；非管理員只能查自己，範圍不含自己時回空陣列（見常見陷阱 32） |
@@ -256,7 +257,7 @@ PowerCloud API key 儲存方式:
 | Hook | Args | 用途 |
 |---|---|---|
 | `pp_site_sync_retry_after_lock` | `subscription_id` | issue #24：搶不到開站鎖時排一次延後重試（`timeout + 60` 秒後）。真正決定要不要重開的是 item 上的冪等旗標。⛔ **去重必須用 `as_has_scheduled_action($hook, $args)`，不可用 `as_schedule_single_action()` 的 `$unique`**——AS 的 unique 判斷（`ActionScheduler_DBStore::build_where_clause_for_insert`）只比對 `hook` + `group_id`，args 完全不進 WHERE；group 留空即 `group_id = 0`，等於「全站只允許一個」，訂閱 A 等重試期間訂閱 B 的重試會被靜默丟棄（回 0 且無人檢查回傳值），B 的客戶付了錢永遠沒有站 |
-| `power_partner/3.7.0/site/disable_retry` | `{subscription_id, site_id}` | issue #62：確認停用結果與失敗重試（30 分、2 小時、8 小時、1 天、3 天，共 5 次），見常見陷阱 50 |
+| `power_partner/3.7.0/site/disable_retry` | `{subscription_id, site_id}` | issue #62：停用中斷後接手、確認停用結果與失敗重試（30 分、2 小時、8 小時、1 天、3 天），以及恢復後重新打開的確認與重試，見常見陷阱 50 |
 | `power_partner_issue22_backfill_batch` | `page` | issue #22：一次性補排的分批處理，每批 50 筆，處理滿一批就排下一頁。handler 必須綁在 `Compatibility::__construct()` 的 early return **之前**，否則第二批之後找不到 callback |
 | `power_partner_compatibility_scheduler` | — | 相容設定的非同步入口 |
 | `power_partner/3.6.0/cloud/migrate` | — | `Cloud\Core\Migration::run()`：每日（`DAY_IN_SECONDS`）recurring，把 legacy 帳密換成經銷商專屬應用程式密碼。`init` 時若 `needs_migration()` 且未排程 → 排 `time() + 300` 首次執行；不需遷移（已有有效專屬密碼 / 沒有 legacy 帳密 / 已標 `failed`）時 `as_unschedule_all_actions()` 自動移除。不寄信，結果寫 `power_partner_cloud_migration` + log |
@@ -326,9 +327,9 @@ string $key, $enabled, $subject, $body, $action_name, $days, $operator; bool $un
 
 12. **PowerCloud 停用/啟用回傳 bool** — `FetchPowerCloud::disable_site()` / `enable_site()` 只有 HTTP 2xx 才回傳 `true`（issue #13）。呼叫端必須依回傳值決定訂單備註與 log 等級，不可無條件記成功。另外 PowerCloud API key 禁止 raw 落地 log，一律經 `mask_api_key()` 遮罩（len + sha256 前綴）。
 
-13. **停用/啟用架構判斷靠 `resolve_host_type`，不靠產品欄位** — 既有站的架構 ground truth 是**連結 site id 格式**，不是產品 `power_partner_host_type`（該欄位只決定新站開哪）。`DisableSiteScheduler` / `DisableHooks` 一律**逐站**呼叫 `LinkedSites::resolve_host_type($product_host_type, $site_id)`：**純數字 site id 一律 WPCD（覆寫產品 host_type，含被誤設為 powercloud 的情形）；非純數字（UUID）才參考明確 host_type，為空時預設 PowerCloud**。禁止讓產品欄位覆寫 id 格式——舊 WPCD 站（數字 id）若被導去 PowerCloud API，`/wordpress/{id}/start|stop` 回 HTTP 400 "Validation failed (uuid is expected)"、停用/啟用靜默失敗、卡照扣（issue #18；sopro.tw 訂閱 #38621：產品被設成 powercloud 但連結站是數字 WPCD id）。`Fetch::disable_site()` / `enable_site()` 也已改為回傳 bool 並檢查 HTTP status，`partner_id` 為空時直接回 `false` 不送出。
+13. **停用/啟用架構只看網站編號，不看商品** — 一律**逐站**用 `LinkedSites::get_host_type($site_id)`：純數字 → WPCD，UUID → PowerCloud，其他格式回 `null`，不送出並寫訂單備註。商品的 `power_partner_host_type` 只決定新站開哪。同一筆訂閱可以同時綁兩種架構的站，拿商品設定判斷會把請求送錯主機、停用靜默失敗、卡照扣（issue #18、#62）。`resolve_host_type()` 保留給既有呼叫端，新程式不要用。`Fetch` / `FetchPowerCloud` 的 `disable_site()` / `enable_site()` 回傳 bool，`partner_id` 為空時直接回 `false` 不送出。
 
-14. **WPCD site id 是數字、PowerCloud websiteId 是 UUID（非純數字）** — `resolve_host_type` 的 `ctype_digit()` 是判斷既有站架構的**主訊號**：純數字 → 一定 WPCD（覆寫產品 host_type），其餘 → PowerCloud。此不變量由站長確認。若未來 PowerCloud 改發純數字 websiteId，此判別會失效，需改用更強訊號（如 stored create-response shape：WPCD 存 `site_id`/`server_id`、PowerCloud 存 `data.websiteId`）。
+14. **WPCD site id 是數字、PowerCloud websiteId 是 UUID** — 此不變量由站長確認，常見陷阱 13 靠它判斷架構。若未來 PowerCloud 改發其他格式的 websiteId，要先改 `get_host_type()`，否則停用與啟用都不會送出（只留備註）。
 
 
 15. **計費推送異常一律只寫 log，不寄信給任何人** — `DailyBillingCron` 的所有中止／失敗路徑走 `log_alert()`（原 `notify_admin()`，已移除 `wp_mail`）。**經銷商與服務商信箱兩者都不寄**：寄給經銷商（站台 `admin_email`）沒用，每一種原因的處置——進後台改設定、找開發者、聯絡接收端管理員——都不是收一封信能解決的，排程又由 `Bootstrap.php` 無條件註冊、不問有沒有連結過帳號，模板站與 clone 站全都照跑照寄，噪音會把真正該被看見的告警淹掉；改寄服務商信箱（`info@morepower.club`，v3.5.1 加入後隨即移除）同樣沒用，換收件人沒換掉問題，處置一樣是回站上翻 log、對兩端契約。**新增任何告警路徑一律呼叫 `log_alert()`，不得再引入 `wp_mail`；要加回寄信前先回答「收信人拿到信之後，會做什麼是光看 log 做不到的」。** 代價：異常只能靠 log 或接收端的 stale 資料發現。
@@ -411,5 +412,5 @@ string $key, $enabled, $subject, $body, $action_name, $days, $operator; bool $un
 46. **換網域送出成功不等於變更成功（issue #59）** — 主機端只是排進佇列，數分鐘後才有結果，前後台都由 `js/src/components/DomainChange` 依站台列表的狀態顯示在該站那一列，不可再於送出後顯示成功。判斷邏輯在 `domainChange.ts`（不依賴 React，`pnpm test:js` 測試）：只採用送出之後才取得的列表；送出前就存在的失敗紀錄（比對 `at`）不當成這一次的結果；主機端網域已更新才算成功；查詢失敗顯示「目前查不到結果」。後台直接讀主機端欄位，前台由 `CustomerSites::to_public()` 整理成 `domainChange`——主機端的失敗原文可能帶其他網站的名稱與 IP，給客戶前一律經 `public_failure_reason()` 換成固定文案。舊架構（WPCD）查不到結果，只顯示「已送出，請稍後確認」。
 47. **新架構網站列表的查詢參數只能送主機端認得的（issue #61）** — 主機端收到不認得的參數會整個請求回 400，搜尋就是因為送了 `websiteKeyword`（主機端拼成 `webisteKeyword`）而失效，並在 `bc2d81e` 被註解掉。參數一律由 `SiteList/websiteQuery.ts` 組出，兩種拼法都支援（收到 400 換另一種並記住），新增條件前先確認主機端有這個欄位。舊架構（WPCD）的 `apps` 端點沒有關鍵字參數，不能搜尋。
 48. **換網域前的 DNS 檢查只提醒、不擋住送出（issue #63）** — 主機端 `GET /dns/check` 回目前的 A 紀錄與應指向的 IP；後台直接呼叫，前台走 `/powercloud/sites/{id}/domain-check`（先計次、再確認歸屬），⛔ 不可拿掉歸屬確認與次數限制，否則會變成任何客戶都能用的 DNS 查詢工具。判斷在 `DomainChange/domainCheck.ts`（不依賴 React，`pnpm test:js` 測試）：已指對直接送出；其餘（未指對、沒有紀錄、CDN 代理、網域被其他網站使用、無法檢查）先在視窗顯示結果，按「仍要變更」照樣送出。主機端不會回報代理，由前端比對 Cloudflare 公布的 IP 範圍；走代理的網域主機端一定會擋下，所以文案要請客戶先關閉代理。主機端把查詢失敗也回成空陣列，「沒有紀錄」因此不能說成網域不存在。舊架構（WPCD）沒有檢查端點，只在視窗顯示應指向的 IP。
-49. **網站列表的「訂閱已結束、網站還開著」只標示，是否結束與停用走同一個判斷（issue #62）** — `Domains\Site\Core\SiteStatusApi` 只讀本站資料，以 `LiveBinding::is_ended()` 加 `SiteOwnership::get_keep_reason()` 判斷：網站可能屬於同一張訂單的其他有效訂閱時不標，免得經銷商照著標示停錯。還有停用排程的算寬限期，只寫預計日期。網站是否還開著由前端以列表資料判斷（`SiteSubscription/siteSubscription.ts`，`pnpm test:js` 測試），查不到或狀態異常寫「無法確認」，不可當成已停用。篩選時主機端與雲端都不知道訂閱狀態，前端要抓完整份網站清單再比對，抓不完就報錯，不可只顯示部分結果；沒有已結束的訂閱時不抓。
-50. **⛔ 自動重試只處理「這次停用失敗」，停用成功過一次就不可再停（issue #62）** — 正式站常有站停用後又被人打開。`Domains\Site\Services\SiteDisabler` 每次送出前都複查 `LiveBinding::is_ended()`、網站仍歸這筆訂閱、`SiteOwnership::get_keep_reason()`，結果記在 `_pp_disable_site_state_{site_id}`；成功後留著 `done`，直到訂閱恢復後再次結束才清除（升級時對已取消的訂閱重新觸發 `SUBSCRIPTION_FAILED` 不算新的一輪）。規則：(1) 新架構回 2xx 只是排進佇列，5 分鐘後查網站狀態；主機端的錯誤不寫是哪個操作造成的，只有在 `CONFIRM_WINDOW`（30 分鐘）內看到才算停用失敗。(2) 重試前再查一次，主機端錯誤與上次不同、或正在啟動／停用，代表有人動過，不再重試。(3) 舊架構沒收到回應時 5 分鐘後重送（已停用的站雲端直接回成功），超過 30 分鐘就不送。(4) 從本站手動啟用或停用（`v2/toggle-site`、前台啟動／停止）後不再重試；後台新架構的啟用由瀏覽器直連主機端，前端要先呼叫 `/site-disable-retry/cancel`。**原則：無法排除「其實停用成功過」時一律停止重試、只留標示。** 直接在主機端操作時本站不知道，只能靠 (2)。(5) 停用與恢復共用 `DisableSiteScheduler::get_sites()`，商品刪除、改類型、沒有父訂單都照綁定處理；只改其中一邊會停了卻沒有重新啟用。(6) 更新外掛不會回頭停用以前漏停的站。
+49. **網站列表的「訂閱已結束、網站還開著」只標示，是否結束與停用走同一個判斷（issue #62）** — `Domains\Site\Core\SiteStatusApi` 只讀本站資料，以 `LiveBinding::is_ended()` 加 `SiteOwnership::get_keep_reason()` 判斷：網站可能屬於同一張訂單的其他有效訂閱時不標，免得經銷商照著標示停錯。還有停用排程的算寬限期，只寫預計日期。網站是否還開著由前端以列表資料判斷（`SiteSubscription/siteSubscription.ts`，`pnpm test:js` 測試），查不到或狀態異常寫「無法確認」，不可當成已停用。篩選時主機端與雲端都不知道訂閱狀態，前端要抓完整份網站清單再比對，抓不完就報錯，不可只顯示部分結果；沒有已結束的訂閱時不抓。訂閱有效但網站停著、而且本站有「打開中／打開失敗」紀錄或查到停用時，標「訂閱有效，網站沒有打開」，同樣只提示。
+50. **⛔ 停用與重新打開（issue #62）：不可停掉有效客戶的站，也不可打開不是本站停的站** — `Domains\Site\Services` 分四個類別：`SiteState`（進度與排程）、`SiteHost`（兩種架構統一的查詢／停用／啟用）、`SiteDisabler`（停用）、`SiteStarter`（重新打開）。**停用**：(1) 每一站每次送出都是「存進度並排好結果確認 → 清快取重讀訂閱、複查 `LiveBinding::is_ended()`、綁定與 `SiteOwnership::get_keep_reason()` → 送出 → 再重讀一次」，順序不可調換：存進度之後才恢復的訂閱，由恢復流程看到這次停用；之前恢復的，由送出前的複查看到。程序中斷時由已排好的排程接手，多站訂閱也先替每一站排好。(2) 停用成功過一次就結束，留著 `done` 直到訂閱恢復後再次結束；無法排除「其實停用成功過、後來又被打開」時一律停止重試、只留標示（`CONFIRM_WINDOW` 30 分鐘、主機端錯誤與上次不同、有其他操作進行中）。升級時對已取消的訂閱重新觸發 `SUBSCRIPTION_FAILED` 不算新的一輪。(3) 新架構回 2xx 只是排進佇列，要查狀態才算數。舊架構逾時、502／503／504／520–524、或 HTTP 200 但沒有 `status`，都是「不知道結果」，先查狀態再決定；雲端每個版本的正常回應都帶 `status`。**重新打開**：(4) 停用可能還在進行（舊架構的啟用會先回成功、之後才停下來，新架構回 409），所以先查狀態，確定停著才送，失敗依 `SiteStarter::RETRY_DELAYS` 有限次重試，每次先複查訂閱仍有效。(5) 只打開 `is_ours` 的站。經銷商手動停的、本來就停著的、點數不足或試用到期停的、分不清的，一律不打開，只留備註與列表提示。更新前停用的站沒有紀錄，由訂單備註判斷（`was_stopped_by_old_version()`），所以⛔ 不可更改「已停用網站」「已排程停用網站」「已重新啟用網站」「網站已手動」這幾種備註的開頭。(6) 從本站手動啟用或停用（`v2/toggle-site`、前台啟動／停止、後台新架構先呼叫 `/site-disable-retry/cancel`）後以人的決定為準。直接在主機端或雲端後台操作時本站不知道。(7) 停用與恢復共用 `DisableSiteScheduler::get_sites()`，商品刪除、改類型、沒有父訂單都照綁定處理。(8) 更新外掛不會回頭停用以前漏停的站，但更新當下還在寬限期的舊排程，會照新規則執行。

@@ -43,7 +43,7 @@ export const fetchEndedSiteIds = async (): Promise<string[]> => {
 	return data.site_ids
 }
 
-/** 手動啟用新架構網站前呼叫：之後不可再自動停用。失敗時不擋住啟用，重試前仍會再查主機端狀態 */
+/** 手動啟用或停止新架構網站前呼叫：之後不再自動停用或打開。失敗時不擋住操作，重試前仍會再查主機端狀態 */
 export const cancelDisableRetry = (siteId: string) =>
 	axios
 		.post(`/${kebab}/site-disable-retry/cancel`, { site_id: siteId })

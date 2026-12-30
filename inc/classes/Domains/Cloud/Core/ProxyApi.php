@@ -194,8 +194,9 @@ final class ProxyApi {
 
 		if ( 'v2/toggle-site' === $path && CloudClient::is_success( $response ) ) {
 			// 雲端失敗時可能回 HTTP 200、把 500 寫在 body 的 status
-			$body = Arr::assoc( json_decode( (string) \wp_remote_retrieve_body( $response ), true ) );
-			if ( (int) ( $body['status'] ?? 200 ) < 400 ) {
+			$body   = Arr::assoc( json_decode( (string) \wp_remote_retrieve_body( $response ), true ) );
+			$status = (int) ( $body['status'] ?? 0 );
+			if ( $status && $status < 400 ) {
 				SiteDisabler::on_manual_toggle( (string) ( $params['site_id'] ?? '' ) );
 			}
 		}

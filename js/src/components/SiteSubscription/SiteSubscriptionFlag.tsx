@@ -2,7 +2,7 @@ import { Tag } from 'antd'
 
 import { getSiteFlag, TOpenState, TSiteSubscription } from './siteSubscription'
 
-/** 顯示在該站那一列：訂閱已結束但網站還開著 */
+/** 顯示在該站那一列：訂閱已結束但網站還開著，或訂閱有效但網站沒有打開 */
 export const SiteSubscriptionFlag = ({
 	site,
 	openState,

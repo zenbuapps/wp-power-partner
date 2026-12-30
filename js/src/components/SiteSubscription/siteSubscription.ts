@@ -7,12 +7,15 @@ export type TSiteSubscription = {
 	/** 綁定的訂閱全部已取消或已過期 */
 	ended: boolean
 
+	/** 至少一筆訂閱是啟用中或待取消 */
+	active: boolean
+
 	/** 寬限期內的預計停用時間 */
 	disable_at: string | null
 
-	/** 停用送出後的進度；沒有未完成的停用時為 null */
+	/** 訂閱已結束時是停用的進度，仍有效時是重新打開的進度；沒有未完成的處理時為 null */
 	progress: {
-		step: 'verifying' | 'retrying' | 'failed'
+		step: 'verifying' | 'retrying' | 'failed' | 'starting' | 'start_failed'
 		reason: string
 		next_at: string | null
 	} | null
@@ -39,11 +42,36 @@ export type TSiteFlag = {
 	detail?: string
 }
 
+/** 訂閱有效，網站卻沒有打開 */
+const getClosedFlag = (
+	{ progress }: TSiteSubscription,
+	openState: TOpenState
+): TSiteFlag | null => {
+	// 沒有在重新打開的網站查不到狀態時不標，免得每個異常的網站都出現提示
+	if (openState === 'open' || (openState === 'unknown' && !progress)) return null
+
+	const { step, reason, next_at } = progress ?? {}
+	return {
+		color: 'warning',
+		title:
+			openState === 'closed'
+				? '訂閱有效，網站沒有打開'
+				: '訂閱有效，無法確認網站是否已打開',
+		detail:
+			step === 'starting'
+				? `${reason}，將於 ${next_at} 再次確認`
+				: step === 'start_failed'
+					? `自動打開失敗：${reason}。請手動啟用`
+					: '不是因訂閱結束而停用，或無法確認原因，不會自動打開。如需打開請手動啟用',
+	}
+}
+
 /** 要標在網站那一列的提示；不需要標示時為 null */
 export const getSiteFlag = (
 	site: TSiteSubscription | undefined,
 	openState: TOpenState
 ): TSiteFlag | null => {
+	if (site?.active && !site.ended) return getClosedFlag(site, openState)
 	if (!site?.ended || openState === 'closed') return null
 
 	if (site.disable_at) {

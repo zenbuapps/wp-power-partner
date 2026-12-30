@@ -8,7 +8,6 @@ use J7\PowerPartner\Plugin;
 use J7\Powerhouse\Domains\AsSchedulerHandler\Shared\Base;
 use J7\PowerPartner\ShopSubscription;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
-use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
 
 /**
@@ -72,10 +71,8 @@ final class DisableSiteScheduler extends Base {
 		self::note_unlinked_sites( $subscription );
 
 		$sites = self::get_sites( $subscription );
-		foreach ( $sites as $site_id => $host_type ) {
-			SiteDisabler::disable( $subscription, (string) $site_id, $host_type );
-		}
-		self::note_sibling_sites( $subscription, array_map( 'strval', array_keys( $sites ) ) );
+		SiteDisabler::disable_all( $subscription, $sites );
+		self::note_sibling_sites( $subscription, $sites );
 
 		if ( $sites || $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
 			return;
@@ -93,7 +90,7 @@ final class DisableSiteScheduler extends Base {
 	 * 商品已刪除、改成其他類型、或沒有父訂單時照樣處理：網站歸誰看綁定，與這些無關（issue #62）。
 	 *
 	 * @param \WC_Subscription $subscription 訂閱
-	 * @return array<int|string, string> 網站 id => 架構
+	 * @return array<int, string> 網站 id
 	 */
 	public static function get_sites( \WC_Subscription $subscription ): array {
 		$sites           = [];
@@ -102,17 +99,7 @@ final class DisableSiteScheduler extends Base {
 		$linked_site_ids = array_filter( ShopSubscription::get_linked_site_ids( $subscription->get_id() ) );
 
 		if ( $linked_site_ids ) {
-			// 產品 host_type 欄位（migration 前的舊產品、已刪除的商品為空）
-			$product_host_type = '';
-			foreach ( $items as $item ) {
-				$product_host_type = $product_host_type ?: (string) \get_post_meta( $item->get_variation_id() ?: $item->get_product_id(), LinkedSites::HOST_TYPE_FIELD_NAME, true );
-			}
-			// 架構逐站由 LinkedSites::resolve_host_type 判斷（數字=WPCD；其餘看明確 host_type，空值=PowerCloud）
-			// 不可「空值一律 powercloud」，否則舊 WPCD 站（數字 id）會被導去 PowerCloud API 而靜默失敗（issue #18）
-			foreach ( $linked_site_ids as $site_id ) {
-				$sites[ (string) $site_id ] = LinkedSites::resolve_host_type( $product_host_type, (string) $site_id );
-			}
-			return $sites;
+			return array_values( array_unique( array_map( static fn( $id ): string => (string) $id, $linked_site_ids ) ) );
 		}
 
 		// 綁定是被明確解除的：原始開站紀錄裡的網站已經不歸這筆訂閱管
@@ -124,7 +111,7 @@ final class DisableSiteScheduler extends Base {
 		foreach ( $items as $item ) {
 			$website_id = SiteOwnership::get_recorded_site_id( $item );
 			if ( '' !== $website_id ) {
-				$sites[ $website_id ] = LinkedSites::DEFAULT_HOST_TYPE;
+				$sites[] = $website_id;
 				continue;
 			}
 			Plugin::logger(
@@ -136,7 +123,7 @@ final class DisableSiteScheduler extends Base {
 				]
 			);
 		}
-		return $sites;
+		return array_values( array_unique( $sites ) );
 	}
 
 	/**
@@ -165,7 +152,7 @@ final class DisableSiteScheduler extends Base {
 				array_diff( array_map( static fn( $id ): string => (string) $id, ShopSubscription::get_linked_site_ids( $sibling_id ) ), $handled_ids ),
 				// 有停用紀錄的，那一筆已經停用或還在重試（issue #62）
 				static fn( string $id ): bool => '' !== $id
-					&& ! ( $sibling instanceof \WC_Subscription && SiteDisabler::get_state( $sibling, $id ) )
+					&& ! ( $sibling instanceof \WC_Subscription && SiteState::get( $sibling, $id ) )
 					&& in_array( SiteOwnership::get_site_owner_id( $parent_order, $id, [ $subscription->get_id(), ...$sibling_ids ] ), [ null, $subscription->get_id() ], true )
 					&& null === SiteOwnership::get_keep_reason( $subscription, $id )
 			);

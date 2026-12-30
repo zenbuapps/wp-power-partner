@@ -25,6 +25,7 @@ const {
 const site = (extra = {}) => ({
 	subscriptions: [{ id: 1, status: '已取消', customer: '客戶' }],
 	ended: true,
+	active: false,
 	disable_at: null,
 	progress: null,
 	...extra,
@@ -69,6 +70,27 @@ test('查不到目前狀態時寫無法確認，不當成已停用', () => {
 	assert.equal(getWpcdOpenState(undefined), 'open')
 	assert.equal(getWpcdOpenState('broken'), 'unknown')
 	assert.match(getSiteFlag(site(), 'unknown').title, /無法確認/)
+})
+
+test('訂閱有效但網站停著時提示，開著或沒有有效訂閱時不提示', () => {
+	const live = (step) => ({ ...progress(step), ended: false, active: true })
+	const idle = site({ ended: false, active: true })
+	assert.equal(getSiteFlag(idle, 'open'), null)
+	assert.equal(getSiteFlag(idle, 'unknown'), null)
+	assert.equal(getSiteFlag(live('starting'), 'open'), null)
+	assert.equal(getSiteFlag(site({ ended: false }), 'closed'), null)
+
+	assert.equal(getSiteFlag(idle, 'closed').title, '訂閱有效，網站沒有打開')
+	assert.match(getSiteFlag(idle, 'closed').detail, /不會自動打開/)
+	assert.equal(
+		getSiteFlag(live('starting'), 'closed').detail,
+		'主機端忙碌，將於 2026-12-31 10:00 再次確認'
+	)
+	assert.equal(
+		getSiteFlag(live('start_failed'), 'closed').detail,
+		'自動打開失敗：主機端忙碌。請手動啟用'
+	)
+	assert.match(getSiteFlag(live('start_failed'), 'unknown').title, /無法確認/)
 })
 
 test('篩選：只留還開著或無法確認的，清單裡沒有的另外計數', () => {

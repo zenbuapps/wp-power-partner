@@ -6,14 +6,12 @@ namespace J7\PowerPartner\Domains\Site\Core;
 
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
-use J7\PowerPartner\Api\Fetch;
-use J7\PowerPartner\Api\FetchPowerCloud;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
 use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
+use J7\PowerPartner\Domains\Site\Services\SiteStarter;
 use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Plugin;
-use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\ShopSubscription;
 
@@ -35,6 +33,8 @@ final class DisableHooks {
 
 		// // 訂閱失敗 -> 成功時，取消 禁用網站 的排程
 		\add_action(Action::SUBSCRIPTION_SUCCESS->get_action_hook(), [ $this, 'cancel_disable_site_schedule' ], 10, 2);
+
+		\add_action( 'woocommerce_subscription_status_updated', [ $this, 'adopt_old_stops' ], 5, 3 );
 
 		// 訂閱成功 -> 成功時，重新啟用所有停止的網站，並且取消 禁用網站 的排程
 		\add_action(Action::SUBSCRIPTION_SUCCESS->get_action_hook(), [ $this, 'restart_all_stopped_sites_scheduler' ], 20, 2);
@@ -75,11 +75,25 @@ final class DisableHooks {
 	public function cancel_disable_site_schedule( $subscription, $args ): void {
 		$disable_site_scheduler = new DisableSiteScheduler($subscription);
 		$disable_site_scheduler->unschedule();
-		SiteDisabler::cancel( $subscription );
 	}
 
 	/**
-	 * 訂閱成功時 取消所有已排程的禁用網站的排程, 並且重新啟用所有停止的網站
+	 * 訂閱離開已取消或已過期時，記下更新前就停用的網站（要在 Powerhouse 發出恢復事件之前）
+	 *
+	 * @param mixed  $subscription 訂閱
+	 * @param string $to_status    新狀態
+	 * @param string $from_status  舊狀態
+	 * @return void
+	 */
+	public function adopt_old_stops( $subscription, $to_status, $from_status ): void {
+		$ended = [ Status::CANCELLED->value, Status::EXPIRED->value ];
+		if ( $subscription instanceof \WC_Subscription && in_array( $from_status, $ended, true ) && ! in_array( $to_status, $ended, true ) ) {
+			SiteStarter::adopt_old_stops( $subscription );
+		}
+	}
+
+	/**
+	 * 訂閱成功時 取消所有已排程的禁用網站的排程, 並且重新打開因訂閱結束而停用的網站
 	 *
 	 * @param \WC_Subscription     $subscription post
 	 * @param array<string, mixed> $args 排程的參數
@@ -101,11 +115,7 @@ final class DisableHooks {
 			return;
 		}
 
-		$current_user_id = $parent_order instanceof \WC_Order ? $parent_order->get_customer_id() : $subscription->get_customer_id();
-
-		foreach ( DisableSiteScheduler::get_sites( $subscription ) as $site_id => $host_type ) {
-			$site_id = (string) $site_id;
-
+		foreach ( DisableSiteScheduler::get_sites( $subscription ) as $site_id ) {
 			if ( ! $is_linked && $parent_order instanceof \WC_Order ) {
 				$new_owner_id = self::get_new_owner_id( $subscription, $parent_order, $site_id );
 				if ( $new_owner_id ) {
@@ -114,26 +124,7 @@ final class DisableHooks {
 				}
 			}
 
-			$is_wpcd = LinkedSites::WPCD_HOST_TYPE === $host_type;
-			$success = $is_wpcd
-			? Fetch::enable_site( $site_id )
-			: FetchPowerCloud::enable_site( (string) $current_user_id, $site_id );
-
-			if ( ! $success ) {
-				$hint     = $is_wpcd ? '請檢查 WPCD API 與 partner_id 設定' : '請檢查 PowerCloud API';
-				$id_label = $is_wpcd ? "網站ID: {$site_id}" : "websiteId: {$site_id}";
-				$subscription->add_order_note( "重新啟用網站失敗，{$id_label}，{$hint}" );
-				$subscription->save();
-			}
-			Plugin::logger(
-				$success ? 'restart WordPress site success' : 'restart WordPress site failed',
-				$success ? 'info' : 'error',
-				[
-					'site_id'         => $site_id,
-					'host_type'       => $host_type,
-					'subscription_id' => $subscription_id,
-				]
-			);
+			SiteStarter::restart( $subscription, $site_id );
 		}
 	}
 

@@ -65,42 +65,35 @@ final class LinkedSites {
 	}
 
 	/**
-	 * 解析「既有連結站」的實際架構
+	 * 由網站編號判斷在哪個架構（issue #18、#62）
 	 *
-	 * 停用/啟用的對象是已開好的站，其架構的 ground truth 是「連結站 id 格式」。
-	 * 此格式是不可變事實，優先於可能被改動或誤設的產品 host_type 欄位
-	 * （該欄位只決定「新站開在哪」）。
+	 * 純數字是舊架構（WPCD）、UUID 是新架構（PowerCloud）。不可看商品的設定：
+	 * 同一張訂單可以混用兩種架構，而舊架構的雲端會把 `51234a7b-…` 轉成 51234，可能動到別人的網站。
 	 *
-	 * 不變量（站長確認）：
-	 *  - WPCD（舊架構，cloud.luke.cafe）site id 一律為「純數字」。
-	 *  - PowerCloud（新架構，api.wpsite.pro）websiteId 一律為「UUID」（非純數字）。
+	 * @param string $site_id 網站 id
+	 * @return string|null self::WPCD_HOST_TYPE 或 self::DEFAULT_HOST_TYPE；其他格式為 null，不可送出停用或啟用
+	 */
+	public static function get_host_type( string $site_id ): ?string {
+		if ( \ctype_digit( $site_id ) ) {
+			return self::WPCD_HOST_TYPE;
+		}
+		return preg_match( '/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iD', $site_id ) ? self::DEFAULT_HOST_TYPE : null;
+	}
+
+	/**
+	 * 判斷網站的架構，編號看不出來時才參考商品的設定
 	 *
-	 * 規則：
-	 *  1. site id 為純數字 → 一定是 WPCD，覆寫一切（含產品被設成 powercloud 的情形）。
-	 *  2. site id 非純數字（UUID）→ 尊重明確 host_type；為空 / 非法值時預設 PowerCloud。
+	 * 停用與啟用不可使用，一律用 get_host_type()。
 	 *
-	 * 為什麼數字一律 WPCD、且覆寫明確 powercloud：純數字 id 不可能是 PowerCloud 的 UUID，
-	 * 故為最強訊號。若放任產品 host_type=powercloud 把數字（WPCD）站導去 PowerCloud，
-	 * PowerCloud 的 /wordpress/{id}/start|stop 會回 HTTP 400 "Validation failed (uuid is expected)"
-	 * → 停用/啟用靜默失敗、站照跑、卡照扣（issue #18 後續：sopro.tw 訂閱 #38621）。
-	 *
-	 * @param string $product_host_type 產品 meta 的 host_type（僅在 id 非純數字時參考）
+	 * @param string $product_host_type 產品 meta 的 host_type
 	 * @param string $site_id           連結站 id
 	 * @return string self::WPCD_HOST_TYPE 或 self::DEFAULT_HOST_TYPE（powercloud）
 	 */
 	public static function resolve_host_type( string $product_host_type, string $site_id ): string {
-		// 純數字 site id 一定是 WPCD（PowerCloud 為 UUID），最強訊號，覆寫產品 host_type 設定。
-		if ( \ctype_digit( $site_id ) ) {
-			return self::WPCD_HOST_TYPE;
-		}
-
-		// 非純數字（UUID 或空）：尊重明確 host_type，否則預設 PowerCloud。
-		if ( self::WPCD_HOST_TYPE === $product_host_type || self::DEFAULT_HOST_TYPE === $product_host_type ) {
-			return $product_host_type;
-		}
-
-		return self::DEFAULT_HOST_TYPE;
+		$fallback = self::WPCD_HOST_TYPE === $product_host_type ? self::WPCD_HOST_TYPE : self::DEFAULT_HOST_TYPE;
+		return self::get_host_type( $site_id ) ?? $fallback;
 	}
+
 
 	/**
 	 * Custom field for subscription

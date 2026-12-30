@@ -14,6 +14,7 @@ use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Api\PowerCloudApiKey;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
 use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
+use J7\PowerPartner\Domains\Site\Services\SiteState;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\ShopSubscription;
 
@@ -35,10 +36,13 @@ class SiteDisableRetryTest extends TestCase {
 	private array $starts = [];
 
 	/** @var array{0: int, 1: string} 停用請求的回應 */
-	private array $stop_response = [ 200, '{}' ];
+	private array $stop_response = [ 200, '{"status":200}' ];
 
 	/** @var array{0: int, 1: string} 查詢單一網站的回應 */
 	private array $site_response = [ 200, '{"status":"running"}' ];
+
+	/** @var array<int, string> 舊架構已停用的網站 id */
+	private array $closed = [];
 
 	/** 沒有收到回應時的錯誤 */
 	private string $transport_error = 'cURL error 28: Operation timed out';
@@ -59,7 +63,7 @@ class SiteDisableRetryTest extends TestCase {
 		if ( ! \has_action( DisableSiteScheduler::get_hook() ) ) {
 			DisableSiteScheduler::register();
 		}
-		if ( ! \has_action( SiteDisabler::RETRY_HOOK ) ) {
+		if ( ! \has_action( SiteState::RETRY_HOOK ) ) {
 			SiteDisabler::register();
 		}
 		$this->customer_id = $this->factory()->user->create( [ 'role' => 'customer', 'display_name' => '測試客戶' ] );
@@ -72,7 +76,7 @@ class SiteDisableRetryTest extends TestCase {
 		\add_filter(
 			'pre_http_request',
 			function ( $pre, $args, $url ) {
-				$response = [ 200, '{}' ];
+				$response = [ 200, '{"status":200}' ];
 				if ( str_contains( (string) $url, '/disable-site' ) ) {
 					$this->stops[] = (string) ( json_decode( (string) $args['body'], true )['site_id'] ?? '' );
 					$response      = $this->stop_response;
@@ -85,6 +89,8 @@ class SiteDisableRetryTest extends TestCase {
 					$this->starts[] = $matches[1];
 				} elseif ( str_contains( (string) $url, '/toggle-site' ) ) {
 					$response = $this->toggle_response;
+				} elseif ( str_contains( (string) $url, '/apps?' ) ) {
+					$response = [ 200, (string) \wp_json_encode( [ 'status' => 200, 'data' => [ 'list' => array_map( static fn( $id ): array => [ 'ID' => $id ], $this->closed ) ] ] ) ];
 				} elseif ( str_contains( (string) $url, '/websites/' ) ) {
 					$response = $this->site_response;
 				}
@@ -118,7 +124,6 @@ class SiteDisableRetryTest extends TestCase {
 		foreach ( $this->storages() as $label => [ $storage ] ) {
 			$cases[ "{$label}：舊架構 HTTP 500" ]            = [ $storage, self::WPCD, [ 500, '' ], 'HTTP 500' ];
 			$cases[ "{$label}：舊架構 HTTP 200 但 body 是 500" ] = [ $storage, self::WPCD, [ 200, '{"status":500,"message":"disabled failed"}' ], 'disabled failed' ];
-			$cases[ "{$label}：舊架構逾時" ]                  = [ $storage, self::WPCD, [ 0, '' ], '沒有收到回應，無法確認是否已停用' ];
 			$cases[ "{$label}：新架構忙碌" ]                  = [ $storage, self::CLOUD, [ 409, '{"message":"網站有進行中的操作"}' ], '網站有進行中的操作' ];
 		}
 		return $cases;
@@ -181,7 +186,7 @@ class SiteDisableRetryTest extends TestCase {
 
 	/** @return array<string, mixed>|null 停用紀錄 */
 	private function state( int $id, string $site_id ): ?array {
-		return SiteDisabler::get_state( \wcs_get_subscription( $id ), $site_id );
+		return SiteState::get( \wcs_get_subscription( $id ), $site_id );
 	}
 
 	/** 把送出時間往前推，模擬排程很晚才執行 */
@@ -189,7 +194,7 @@ class SiteDisableRetryTest extends TestCase {
 		$subscription     = \wcs_get_subscription( $id );
 		$state            = $this->state( $id, $site_id );
 		$state['seen_at'] = time() - SiteDisabler::CONFIRM_WINDOW - 60;
-		$subscription->update_meta_data( SiteDisabler::STATE_META_PREFIX . $site_id, $state );
+		$subscription->update_meta_data( SiteState::META_PREFIX . $site_id, $state );
 		$subscription->save();
 	}
 
@@ -224,19 +229,19 @@ class SiteDisableRetryTest extends TestCase {
 		$this->end_and_disable( $id );
 
 		$progress = $this->status( $site_id )['progress'];
-		$this->assertSame( [ SiteDisabler::STEP_RETRYING, $reason ], [ $progress['step'], $progress['reason'] ] );
+		$this->assertSame( [ SiteState::STEP_RETRYING, $reason ], [ $progress['step'], $progress['reason'] ] );
 		$this->assertNotNull( $progress['next_at'] );
 		$this->assertStringContainsString( '停用網站失敗', $this->notes( $id ) );
 		$this->assertStringNotContainsString( '已停用網站', $this->notes( $id ) );
 		$this->assertSame( [ $site_id ], $this->get( 'ended-sites' )['site_ids'] );
 
 		$this->stop_response = [ 200, '{"status":200}' ];
-		$this->assertSame( 1, $this->run_pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertSame( 1, $this->run_pending( SiteState::RETRY_HOOK, $id ) );
 
 		$this->assertSame( [ $site_id, $site_id ], $this->stops );
 		$this->assertStringContainsString( '已停用網站', $this->notes( $id ) );
 		$this->assertNull( $this->status( $site_id )['progress'] );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
 	}
 
 	/** @dataProvider storages */
@@ -247,17 +252,17 @@ class SiteDisableRetryTest extends TestCase {
 		$this->end_and_disable( $id );
 
 		foreach ( SiteDisabler::RETRY_DELAYS as $delay ) {
-			$actions = $this->pending( SiteDisabler::RETRY_HOOK, $id );
+			$actions = $this->pending( SiteState::RETRY_HOOK, $id );
 			$this->assertCount( 1, $actions );
 			$this->assertEqualsWithDelta( time() + $delay, reset( $actions )->get_schedule()->get_date()->getTimestamp(), 60 );
-			$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
+			$this->run_pending( SiteState::RETRY_HOOK, $id );
 		}
 
 		$this->assertCount( 1 + count( SiteDisabler::RETRY_DELAYS ), $this->stops );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
 		$this->assertSame(
 			[
-				'step'    => SiteDisabler::STEP_FAILED,
+				'step'    => SiteState::STEP_FAILED,
 				'reason'  => 'boom',
 				'next_at' => null,
 			],
@@ -272,16 +277,16 @@ class SiteDisableRetryTest extends TestCase {
 		$this->stop_response = [ 500, '' ];
 		$id                  = $this->create_subscription( [ self::WPCD, self::CLOUD ] );
 		$this->end_and_disable( $id );
-		$this->assertCount( 2, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 2, $this->pending( SiteState::RETRY_HOOK, $id ) );
 		$this->stops = [];
 
 		// 付款方式不支援重新啟用時 WCS 會擋，這裡只關心恢復之後的事
 		\add_filter( 'woocommerce_can_subscription_be_updated_to_active', '__return_true' );
 		\wcs_get_subscription( $id )->update_status( 'active' );
 
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
-		$this->assertNull( SiteDisabler::get_state( \wcs_get_subscription( $id ), self::WPCD ) );
-		$this->assertNull( SiteDisabler::get_state( \wcs_get_subscription( $id ), self::CLOUD ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
+		$this->assertNull( SiteState::get( \wcs_get_subscription( $id ), self::WPCD ) );
+		$this->assertNull( SiteState::get( \wcs_get_subscription( $id ), self::CLOUD ) );
 		$this->assertSame( [], $this->stops );
 	}
 
@@ -322,10 +327,10 @@ class SiteDisableRetryTest extends TestCase {
 		$this->end_and_disable( $retry );
 		$this->stops = [];
 		$this->force_status( $retry, $status );
-		$this->assertSame( 1, $this->run_pending( SiteDisabler::RETRY_HOOK, $retry ) );
+		$this->assertSame( 1, $this->run_pending( SiteState::RETRY_HOOK, $retry ) );
 
 		$this->assertSame( [], $this->stops );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $retry ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $retry ) );
 		$this->assertStringContainsString( '取消停用網站的重試', $this->notes( $retry ) );
 	}
 
@@ -340,10 +345,10 @@ class SiteDisableRetryTest extends TestCase {
 		// 5001 同時綁到有效訂閱；5002 解除綁定
 		$live = $this->create_subscription( [ self::WPCD ] );
 		ShopSubscription::remove_linked_site_ids( [ '5002' ] );
-		$this->assertSame( 2, $this->run_pending( SiteDisabler::RETRY_HOOK, $ended ) );
+		$this->assertSame( 2, $this->run_pending( SiteState::RETRY_HOOK, $ended ) );
 
 		$this->assertSame( [], $this->stops );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $ended ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $ended ) );
 		$this->assertStringContainsString( "仍綁在其他有效訂閱 #{$live}", $this->notes( $ended ) );
 		$this->assertStringContainsString( '網站已不綁在此訂閱', $this->notes( $ended ) );
 	}
@@ -370,20 +375,20 @@ class SiteDisableRetryTest extends TestCase {
 		$retry               = $this->create_subscription( [ '5002' ] );
 		$this->end_and_disable( $retry );
 		$this->stops = [];
-		$run_broken( fn() => $this->run_pending( SiteDisabler::RETRY_HOOK, $retry ) );
+		$run_broken( fn() => $this->run_pending( SiteState::RETRY_HOOK, $retry ) );
 		$this->assertSame( [], $this->stops );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $retry ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $retry ) );
 	}
 
 	/** @return array<string, array{0: array{0: int, 1: string}, 1: string, 2: string}> */
 	public function verifications(): array {
 		return [
-			'已停止'        => [ [ 200, '{"status":"stopped"}' ], SiteDisabler::STEP_DONE, '主機端已確認' ],
-			'停用後又被啟動'    => [ [ 200, '{"status":"running","lastActionError":null}' ], SiteDisabler::STEP_DONE, '又被啟動' ],
-			'主機端停用失敗'    => [ [ 200, '{"status":"running","lastActionError":"stop failed"}' ], SiteDisabler::STEP_RETRYING, 'stop failed' ],
-			'仍在處理這次停用'   => [ [ 200, '{"status":"updating","pendingAction":"STOP","pendingRequestId":"r1"}' ], SiteDisabler::STEP_VERIFYING, '已送出停用網站' ],
-			'正在執行其他操作'   => [ [ 200, '{"status":"updating","pendingAction":"START","pendingRequestId":"r2"}' ], SiteDisabler::STEP_FAILED, '不再自動重試' ],
-			'暫時查不到狀態'    => [ [ 503, '' ], SiteDisabler::STEP_VERIFYING, '已送出停用網站' ],
+			'已停止'        => [ [ 200, '{"status":"stopped"}' ], SiteState::STEP_DONE, '主機端已確認' ],
+			'停用後又被啟動'    => [ [ 200, '{"status":"running","lastActionError":null}' ], SiteState::STEP_DONE, '又被啟動' ],
+			'主機端停用失敗'    => [ [ 200, '{"status":"running","lastActionError":"stop failed"}' ], SiteState::STEP_RETRYING, 'stop failed' ],
+			'仍在處理這次停用'   => [ [ 200, '{"status":"updating","pendingAction":"STOP","pendingRequestId":"r1"}' ], SiteState::STEP_VERIFYING, '已送出停用網站' ],
+			'正在執行其他操作'   => [ [ 200, '{"status":"updating","pendingAction":"START","pendingRequestId":"r2"}' ], SiteState::STEP_FAILED, '不再自動重試' ],
+			'暫時查不到狀態'    => [ [ 503, '' ], SiteState::STEP_VERIFYING, '已送出停用網站' ],
 		];
 	}
 
@@ -398,13 +403,13 @@ class SiteDisableRetryTest extends TestCase {
 		$this->assertStringNotContainsString( '已停用網站', $this->notes( $id ) );
 
 		$this->site_response = $response;
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
 
 		$this->assertSame( [ self::CLOUD ], $this->stops, '確認結果時不可再送出停用' );
 		$this->assertSame( $step, $this->state( $id, self::CLOUD )['step'] );
 		$this->assertStringContainsString( $note, $this->notes( $id ) );
-		$is_waiting = in_array( $step, [ SiteDisabler::STEP_VERIFYING, SiteDisabler::STEP_RETRYING ], true );
-		$this->assertCount( $is_waiting ? 1 : 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$is_waiting = in_array( $step, [ SiteState::STEP_VERIFYING, SiteState::STEP_RETRYING ], true );
+		$this->assertCount( $is_waiting ? 1 : 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
 	}
 
 	/** @return array<string, array{0: array{0: int, 1: string}, 1: array{0: int, 1: string}, 2: string}> */
@@ -412,10 +417,10 @@ class SiteDisableRetryTest extends TestCase {
 		$accepted = [ 200, '{"requestId":"r1"}' ];
 		$failed   = [ 200, '{"status":"running","lastActionError":"x"}' ];
 		return [
-			'主機端有錯誤，但不知道是哪個操作' => [ $accepted, $failed, SiteDisabler::STEP_FAILED ],
-			'沒收到回應，網站開著'       => [ [ 0, '' ], [ 200, '{"status":"running"}' ], SiteDisabler::STEP_FAILED ],
-			'一直查不到狀態'          => [ $accepted, [ 503, '' ], SiteDisabler::STEP_FAILED ],
-			'已停止'              => [ $accepted, [ 200, '{"status":"stopped"}' ], SiteDisabler::STEP_DONE ],
+			'主機端有錯誤，但不知道是哪個操作' => [ $accepted, $failed, SiteState::STEP_FAILED ],
+			'沒收到回應，網站開著'       => [ [ 0, '' ], [ 200, '{"status":"running"}' ], SiteState::STEP_FAILED ],
+			'一直查不到狀態'          => [ $accepted, [ 503, '' ], SiteState::STEP_FAILED ],
+			'已停止'              => [ $accepted, [ 200, '{"status":"stopped"}' ], SiteState::STEP_DONE ],
 		];
 	}
 
@@ -430,11 +435,11 @@ class SiteDisableRetryTest extends TestCase {
 		$id = $this->stop_on_cloud( $stop );
 		$this->rewind( $id, self::CLOUD );
 		$this->site_response = $site;
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
 
 		$this->assertSame( [ self::CLOUD ], $this->stops );
 		$this->assertSame( $step, $this->state( $id, self::CLOUD )['step'] );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
 	}
 
 	/** @return array<string, array{0: array{0: int, 1: string}}> */
@@ -451,26 +456,26 @@ class SiteDisableRetryTest extends TestCase {
 	 */
 	public function test_新架構沒收到明確回應時先查狀態_確定沒停成才重試( array $response ): void {
 		$id = $this->stop_on_cloud( $response );
-		$this->assertSame( SiteDisabler::STEP_VERIFYING, $this->state( $id, self::CLOUD )['step'] );
+		$this->assertSame( SiteState::STEP_VERIFYING, $this->state( $id, self::CLOUD )['step'] );
 
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
-		$this->assertSame( SiteDisabler::STEP_RETRYING, $this->state( $id, self::CLOUD )['step'] );
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
+		$this->assertSame( SiteState::STEP_RETRYING, $this->state( $id, self::CLOUD )['step'] );
 		$this->assertSame( [ self::CLOUD ], $this->stops );
 
-		$this->stop_response = [ 200, '{}' ];
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
+		$this->stop_response = [ 200, '{"status":200}' ];
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
 		$this->assertSame( [ self::CLOUD, self::CLOUD ], $this->stops );
-		$this->assertSame( SiteDisabler::STEP_DONE, $this->state( $id, self::CLOUD )['step'] );
+		$this->assertSame( SiteState::STEP_DONE, $this->state( $id, self::CLOUD )['step'] );
 	}
 
 	/** @return array<string, array{0: array{0: int, 1: string}, 1: string, 2: int}> */
 	public function pre_retry_states(): array {
 		return [
-			'沒有人動過'      => [ [ 200, '{"status":"running","lastActionError":"stop failed"}' ], SiteDisabler::STEP_DONE, 2 ],
-			'已停用'        => [ [ 200, '{"status":"stopped"}' ], SiteDisabler::STEP_DONE, 1 ],
-			'停用後又被打開'    => [ [ 200, '{"status":"running","lastActionError":null}' ], SiteDisabler::STEP_FAILED, 1 ],
-			'正在啟動'       => [ [ 200, '{"status":"updating","pendingAction":"START"}' ], SiteDisabler::STEP_FAILED, 1 ],
-			'查不到'        => [ [ 503, '' ], SiteDisabler::STEP_RETRYING, 1 ],
+			'沒有人動過'      => [ [ 200, '{"status":"running","lastActionError":"stop failed"}' ], SiteState::STEP_DONE, 2 ],
+			'已停用'        => [ [ 200, '{"status":"stopped"}' ], SiteState::STEP_DONE, 1 ],
+			'停用後又被打開'    => [ [ 200, '{"status":"running","lastActionError":null}' ], SiteState::STEP_FAILED, 1 ],
+			'正在啟動'       => [ [ 200, '{"status":"updating","pendingAction":"START"}' ], SiteState::STEP_FAILED, 1 ],
+			'查不到'        => [ [ 503, '' ], SiteState::STEP_RETRYING, 1 ],
 		];
 	}
 
@@ -481,12 +486,12 @@ class SiteDisableRetryTest extends TestCase {
 	public function test_新架構重試前確認上次失敗後沒有人動過網站( array $site, string $step, int $stops ): void {
 		$id                  = $this->stop_on_cloud( [ 200, '{"requestId":"r1"}' ] );
 		$this->site_response = [ 200, '{"status":"running","lastActionError":"stop failed"}' ];
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
-		$this->assertSame( SiteDisabler::STEP_RETRYING, $this->state( $id, self::CLOUD )['step'] );
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
+		$this->assertSame( SiteState::STEP_RETRYING, $this->state( $id, self::CLOUD )['step'] );
 
 		$this->site_response = $site;
-		$this->stop_response = [ 200, '{}' ];
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
+		$this->stop_response = [ 200, '{"status":200}' ];
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
 		$this->assertCount( $stops, $this->stops );
 		$this->assertSame( $step, $this->state( $id, self::CLOUD )['step'] );
 	}
@@ -495,13 +500,13 @@ class SiteDisableRetryTest extends TestCase {
 		$this->stop_response = [ 0, '' ];
 		$id                  = $this->create_subscription( [ self::WPCD ] );
 		$this->end_and_disable( $id );
-		$actions = $this->pending( SiteDisabler::RETRY_HOOK, $id );
-		$this->assertEqualsWithDelta( time() + SiteDisabler::VERIFY_DELAY, reset( $actions )->get_schedule()->get_date()->getTimestamp(), 60 );
+		$actions = $this->pending( SiteState::RETRY_HOOK, $id );
+		$this->assertEqualsWithDelta( time() + SiteState::VERIFY_DELAY, reset( $actions )->get_schedule()->get_date()->getTimestamp(), 60 );
 
 		$this->rewind( $id, self::WPCD );
-		$this->run_pending( SiteDisabler::RETRY_HOOK, $id );
+		$this->run_pending( SiteState::RETRY_HOOK, $id );
 		$this->assertSame( [ self::WPCD ], $this->stops );
-		$this->assertSame( SiteDisabler::STEP_FAILED, $this->state( $id, self::WPCD )['step'] );
+		$this->assertSame( SiteState::STEP_FAILED, $this->state( $id, self::WPCD )['step'] );
 	}
 
 	/** @return array<string, array{0: string}> */
@@ -518,8 +523,8 @@ class SiteDisableRetryTest extends TestCase {
 		$this->stop_response   = [ 0, '' ];
 		$id                    = $this->create_subscription( [ $site_id ] );
 		$this->end_and_disable( $id );
-		$this->assertSame( SiteDisabler::STEP_RETRYING, $this->state( $id, $site_id )['step'] );
-		$actions = $this->pending( SiteDisabler::RETRY_HOOK, $id );
+		$this->assertSame( SiteState::STEP_RETRYING, $this->state( $id, $site_id )['step'] );
+		$actions = $this->pending( SiteState::RETRY_HOOK, $id );
 		$this->assertEqualsWithDelta( time() + SiteDisabler::RETRY_DELAYS[0], reset( $actions )->get_schedule()->get_date()->getTimestamp(), 60 );
 	}
 
@@ -532,7 +537,7 @@ class SiteDisableRetryTest extends TestCase {
 		$id            = $this->create_subscription( $sites );
 		$this->end_and_disable( $id );
 		$this->assertSame( $sites, $this->stops );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
 
 		// 有人把網站打開之後，停用排程或殘留的重試又執行一次
 		DisableSiteScheduler::action_callback( [ 'subscription_id' => $id ] );
@@ -590,12 +595,12 @@ class SiteDisableRetryTest extends TestCase {
 		};
 		$this->toggle_response = [ 200, '{"status":500}' ];
 		$toggle();
-		$this->assertCount( 1, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 1, $this->pending( SiteState::RETRY_HOOK, $id ) );
 
 		$this->toggle_response = [ 200, '{"status":200}' ];
 		$toggle();
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
-		$this->assertSame( SiteDisabler::STEP_DONE, $this->state( $id, self::WPCD )['step'] );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
+		$this->assertSame( SiteState::STEP_DONE, $this->state( $id, self::WPCD )['step'] );
 		$this->assertSame( [ self::WPCD ], $this->stops );
 	}
 
@@ -614,12 +619,12 @@ class SiteDisableRetryTest extends TestCase {
 		$admin_id = \get_current_user_id();
 		\wp_set_current_user( $this->customer_id );
 		$this->assertSame( 403, $cancel() );
-		$this->assertCount( 1, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
+		$this->assertCount( 1, $this->pending( SiteState::RETRY_HOOK, $id ) );
 
 		\wp_set_current_user( $admin_id );
 		$this->assertSame( 200, $cancel() );
-		$this->assertCount( 0, $this->pending( SiteDisabler::RETRY_HOOK, $id ) );
-		$this->assertSame( SiteDisabler::STEP_DONE, $this->state( $id, self::CLOUD )['step'] );
+		$this->assertCount( 0, $this->pending( SiteState::RETRY_HOOK, $id ) );
+		$this->assertSame( SiteState::STEP_DONE, $this->state( $id, self::CLOUD )['step'] );
 	}
 
 	public function test_同一張訂單有兩個商品時每個網站只停一次(): void {
@@ -659,7 +664,8 @@ class SiteDisableRetryTest extends TestCase {
 
 	/** @dataProvider storages */
 	public function test_沒有父訂單但有綁定網站_照樣停用與保留_恢復時重新啟用( string $storage ): void {
-		$this->storage = $storage;
+		$this->storage       = $storage;
+		$this->stop_response = [ 200, '{"status":200,"requestId":"r1"}' ];
 		$id            = $this->create_subscription( [ self::WPCD, self::CLOUD, '5002' ] );
 		$live          = $this->create_subscription( [ '5002' ] );
 		$this->detach_parent( $id );
@@ -668,6 +674,8 @@ class SiteDisableRetryTest extends TestCase {
 		$this->assertSame( [ self::WPCD, self::CLOUD ], $this->stops );
 		$this->assertStringContainsString( "保留網站，未停用：5002（仍綁在其他有效訂閱 #{$live}）", $this->notes( $id ) );
 
+		$this->closed        = [ self::WPCD ];
+		$this->site_response = [ 200, '{"status":"stopped"}' ];
 		\add_filter( 'woocommerce_can_subscription_be_updated_to_active', '__return_true' );
 		\wcs_get_subscription( $id )->update_status( 'active' );
 		$this->assertContains( self::WPCD, $this->starts );
