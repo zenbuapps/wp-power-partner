@@ -1,4 +1,3 @@
-import React from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { axios } from '@/api'
 import { kebab } from '@/utils'
@@ -18,9 +17,9 @@ export const useSubscriptionsNextPayment = ({
 	const result = useQuery({
 		queryKey: ['subscriptions/next-payment'],
 		queryFn: () =>
-			axios.get(
-				`${kebab}/subscriptions/next-payment?${subscription_ids.map((id) => `ids[]=${id}`).join('&')}`,
-			),
+			axios.get(`${kebab}/subscriptions/next-payment`, {
+				params: { ids: subscription_ids },
+			}),
 		staleTime: 1000 * 60 * 60 * 24,
 		gcTime: 1000 * 60 * 60 * 24,
 		enabled: !!subscription_ids.length,
