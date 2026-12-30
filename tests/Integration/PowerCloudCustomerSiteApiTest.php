@@ -53,6 +53,9 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 	/** @var array<string, mixed>|\WP_Error|null GET /websites 的假回應；null 為依 $websites 分頁 */
 	private $list_response = null;
 
+	/** @var array<string, mixed>|\WP_Error|null GET /dns/check 的假回應；null 為已指對 */
+	private $dns_response = null;
+
 	/** @var callable pre_http_request filter */
 	private $http_filter;
 
@@ -83,6 +86,9 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 				'url'  => (string) $url,
 				'args' => (array) $args,
 			];
+			if ( str_contains( (string) $url, '/dns/check' ) ) {
+				return $this->dns_response ?? $this->dns( [ '1.2.3.4' ] );
+			}
 			return 'PATCH' === ( $args['method'] ?? '' ) ? $this->fake_patch() : $this->fake_list( (string) $url );
 		};
 		\add_filter( 'pre_http_request', $this->http_filter, 10, 3 );
@@ -700,5 +706,140 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 
 		$this->assertSame( 502, $response->get_status() );
 		$this->assertSame( 'pp_upstream_unavailable', $response->get_data()['code'] );
+	}
+
+	// ========== POST /powercloud/sites/{id}/domain-check ==========
+
+	/**
+	 * @param array<int, mixed>    $ips   A 紀錄
+	 * @param array<string, mixed> $extra 其他欄位
+	 * @return array<string, mixed>
+	 */
+	private function dns( array $ips, array $extra = [] ): array {
+		return $this->http_response(
+			200,
+			(string) \wp_json_encode(
+				[
+					'domain'     => 'new.example.com',
+					'records'    => [
+						'a'         => $ips,
+						'www_a'     => [ '198.51.100.99' ],
+						'www_cname' => [ 'internal.example.com' ],
+						'aaaa'      => [],
+					],
+					'expectedIp' => '1.2.3.4',
+					'pointsHere' => true,
+					'available'  => true,
+					...$extra,
+				]
+			)
+		);
+	}
+
+	/**
+	 * @return array<int, array{url: string, args: array<string, mixed>}>
+	 */
+	private function dns_requests(): array {
+		return array_values( array_filter( $this->http_requests, static fn( $request ) => str_contains( $request['url'], '/dns/check' ) ) );
+	}
+
+	public function test_檢查網域由PHP帶key且只回需要的欄位(): void {
+		$this->dns_response = $this->dns( [ '198.51.100.7', '<script>', 5 ] );
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => 'new.example.com' ] );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame(
+			[
+				'records'    => [ 'a' => [ '198.51.100.7' ] ],
+				'expectedIp' => '1.2.3.4',
+				'available'  => true,
+			],
+			$response->get_data()
+		);
+		$request = $this->dns_requests()[0];
+		parse_str( (string) wp_parse_url( $request['url'], PHP_URL_QUERY ), $query );
+		$this->assertSame(
+			[
+				'domain'    => 'new.example.com',
+				'websiteId' => self::SITE_OWN,
+			],
+			$query
+		);
+		$this->assertSame( self::API_KEY, $request['args']['headers']['X-API-Key'] ?? null );
+	}
+
+	public function test_舊版主機端只有紀錄時仍可檢查(): void {
+		$this->dns_response = $this->http_response( 200, (string) \wp_json_encode( [ 'records' => [ 'a' => [] ] ] ) );
+		\wp_set_current_user( $this->customer_id );
+
+		$this->assertSame(
+			[
+				'records'    => [ 'a' => [] ],
+				'expectedIp' => null,
+				'available'  => null,
+			],
+			$this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => 'new.example.com' ] )->get_data()
+		);
+	}
+
+	public function test_不能替別人的站台檢查網域(): void {
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OTHER, 'domain-check', [ 'domain' => 'new.example.com' ] );
+
+		$this->assertSame( 403, $response->get_status() );
+		$this->assertSame( 'not_owner', $response->get_data()['code'] );
+		$this->assertSame( [], $this->dns_requests() );
+	}
+
+	public function test_訪客不能檢查網域(): void {
+		$this->assertSame( 401, $this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => 'new.example.com' ] )->get_status() );
+		$this->assertSame( [], $this->http_requests );
+	}
+
+	public function test_檢查網域格式不合法回400(): void {
+		\wp_set_current_user( $this->customer_id );
+
+		foreach ( [ '', 'https://new.example.com', 'localhost', "new.example.com\n", [ 'new.example.com' ] ] as $domain ) {
+			$this->assertSame( 400, $this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => $domain ] )->get_status() );
+		}
+		$this->assertSame( [], $this->http_requests );
+	}
+
+	public function test_檢查網域超過次數回429且不呼叫API(): void {
+		\wp_set_current_user( $this->customer_id );
+		for ( $i = 0; $i < 10; $i++ ) {
+			$this->assertSame( 200, $this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => 'new.example.com' ] )->get_status() );
+		}
+		$this->http_requests = [];
+
+		$response = $this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => 'new.example.com' ] );
+
+		$this->assertSame( 429, $response->get_status() );
+		$this->assertSame( [], $this->http_requests );
+		// 只限制檢查，不影響送出，也不影響其他客戶
+		$this->assertSame( 200, $this->post_action( self::SITE_OWN, 'domain', [ 'domain' => 'new.example.com' ] )->get_status() );
+		\wp_set_current_user( $this->other_customer_id );
+		$this->assertSame( 200, $this->post_action( self::SITE_OTHER, 'domain-check', [ 'domain' => 'new.example.com' ] )->get_status() );
+	}
+
+	public function test_檢查服務沒有回應或回應異常時回502(): void {
+		\wp_set_current_user( $this->customer_id );
+		$responses = [
+			new \WP_Error( 'http_request_failed', 'timeout' ),
+			$this->http_response( 500, '{"message":"internal detail"}' ),
+			$this->http_response( 200, '<html>' ),
+			$this->http_response( 200, '{"records":[]}' ),
+		];
+
+		foreach ( $responses as $upstream ) {
+			$this->dns_response = $upstream;
+			$response           = $this->post_action( self::SITE_OWN, 'domain-check', [ 'domain' => 'new.example.com' ] );
+			$this->assertSame( 502, $response->get_status() );
+			$this->assertSame( 'pp_upstream_unavailable', $response->get_data()['code'] );
+			$this->assertStringNotContainsString( 'internal detail', (string) \wp_json_encode( $response->get_data() ) );
+		}
 	}
 }
