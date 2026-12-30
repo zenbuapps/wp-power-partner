@@ -334,6 +334,64 @@ abstract class FetchPowerCloud
 	}
 
 	/**
+	 * 查詢網域目前的 A 紀錄與應指向的 IP（換網域前的檢查，issue #63）
+	 *
+	 * 呼叫前必須先確認站台屬於該客戶（Domains\PowerCloud\Services\CustomerSites）。
+	 *
+	 * @param string $user_id    當前用戶 ID
+	 * @param string $website_id 網站 ID
+	 * @param string $domain     要檢查的網域
+	 * @return array{records: array{a: array<int, string>}, expectedIp: string|null, available: bool|null}|null 查不到結果時為 null
+	 */
+	public static function check_domain(string $user_id, string $website_id, string $domain): ?array
+	{
+		$response = \wp_remote_get(
+			Bootstrap::instance()->powercloud_api . '/dns/check?' . http_build_query(
+				[
+					'domain'    => $domain,
+					'websiteId' => $website_id,
+				]
+			),
+			[
+				'headers' => [ 'X-API-Key' => (string) self::get_powercloud_api_key($user_id) ],
+				'timeout' => 10,
+			]
+		);
+
+		$status  = (int) \wp_remote_retrieve_response_code($response);
+		$decoded = json_decode((string) \wp_remote_retrieve_body($response), true);
+		$records = is_array($decoded) && is_array($decoded['records'] ?? null) ? $decoded['records'] : [];
+		if ($status < 200 || $status >= 300 || !is_array($decoded) || !is_array($records['a'] ?? null)) {
+			Plugin::logger(
+				'check_domain error',
+				'warning',
+				[
+					'user_id'       => $user_id,
+					'websiteId'     => $website_id,
+					'response_code' => $status,
+					'error'         => \is_wp_error($response) ? $response->get_error_message() : '',
+				]
+			);
+			return null;
+		}
+
+		$ips = [];
+		foreach ($records['a'] as $ip) {
+			if (is_string($ip) && false !== filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+				$ips[] = $ip;
+			}
+		}
+
+		$expected_ip = $decoded['expectedIp'] ?? null;
+		$available   = $decoded['available'] ?? null;
+		return [
+			'records'    => [ 'a' => $ips ],
+			'expectedIp' => is_string($expected_ip) && false !== filter_var($expected_ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) ? $expected_ip : null,
+			'available'  => is_bool($available) ? $available : null,
+		];
+	}
+
+	/**
 	 * 取得本 API Key 所屬帳號下的網站全量清單（依回應 total 分頁拉完）
 	 *
 	 * 回傳值語義（呼叫端務必區分）：

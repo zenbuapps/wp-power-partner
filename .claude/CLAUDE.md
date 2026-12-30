@@ -201,6 +201,7 @@ PowerCloud API key 儲存方式:
 | GET | `/powercloud/sites` | 已登入 | 當前使用者的 PowerCloud 站台（只含 `CustomerSites::PUBLIC_FIELDS`），見常見陷阱 40 |
 | POST | `/powercloud/sites/{id}/start`、`/stop` | 已登入 | 啟動 / 停止自己的站台，不是自己的回 403 `not_owner` |
 | POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 45） |
+| POST | `/powercloud/sites/{id}/domain-check` | 已登入 | `{domain}` 換網域前檢查自己站台的新網域指到哪裡，回 `{records: {a}, expectedIp, available}`。每人 10 分鐘 10 次，超過回 429；查不到結果回 502（常見陷阱 47） |
 | POST | `/powercloud/sites/{id}/domain-failure/dismiss` | 已登入 | 關閉自己站台的「網域變更失敗」提示 |
 | GET | `/customers-by-search` | `manage_options` | 搜尋用戶 |
 | GET | `/customers` | 已登入（`is_user_logged_in`） | 以 ID 陣列查詢用戶。3.5.5 起不再 public；非管理員只能查自己，範圍不含自己時回空陣列（見常見陷阱 32） |
@@ -402,3 +403,4 @@ string $key, $enabled, $subject, $body, $action_name, $days, $operator; bool $un
 44. **⛔ 停用網站前必須確認它沒有綁在其他有效訂閱上，改綁一律經 `ShopSubscription::change_linked_site_ids()`** — `DisableSiteScheduler::action_callback()` 的兩條路徑（`pp_linked_site_ids` 逐站、沒有綁定時退回原始訂單 item 的 `websiteId`）都要先過 `keep_if_in_use()`，規則與授權碼相同（`Subscription\Utils\LiveBinding`：只有明確 cancelled / expired 才算結束，查詢失敗一律保留）。改綁把原訂閱清空時會寫 `pp_linked_site_ids_cleared`：少了它，取消原訂閱會退回去停「原始開站紀錄」的網站，也就是已經改綁給別人、正在使用的站。更新前就已清空的訂閱沒有標記，仍走原本的退回路徑，由 `keep_if_in_use()` 保護。以 meta 反查訂閱一律用 `Subscription\Utils\Base::find_ids_by_meta()`，`get_posts()` 在 HPOS 關閉同步時查不到任何訂閱（改綁因此不會解除原訂閱）。
 45. **換網域送出成功不等於變更成功（issue #59）** — 主機端只是排進佇列，數分鐘後才有結果，前後台都由 `js/src/components/DomainChange` 依站台列表的狀態顯示在該站那一列，不可再於送出後顯示成功。判斷邏輯在 `domainChange.ts`（不依賴 React，`pnpm test:js` 測試）：只採用送出之後才取得的列表；送出前就存在的失敗紀錄（比對 `at`）不當成這一次的結果；主機端網域已更新才算成功；查詢失敗顯示「目前查不到結果」。後台直接讀主機端欄位，前台由 `CustomerSites::to_public()` 整理成 `domainChange`——主機端的失敗原文可能帶其他網站的名稱與 IP，給客戶前一律經 `public_failure_reason()` 換成固定文案。舊架構（WPCD）查不到結果，只顯示「已送出，請稍後確認」。
 46. **新架構網站列表的查詢參數只能送主機端認得的（issue #61）** — 主機端收到不認得的參數會整個請求回 400，搜尋就是因為送了 `websiteKeyword`（主機端拼成 `webisteKeyword`）而失效，並在 `bc2d81e` 被註解掉。參數一律由 `SiteList/websiteQuery.ts` 組出，兩種拼法都支援（收到 400 換另一種並記住），新增條件前先確認主機端有這個欄位。舊架構（WPCD）的 `apps` 端點沒有關鍵字參數，不能搜尋。
+47. **換網域前的 DNS 檢查只提醒、不擋住送出（issue #63）** — 主機端 `GET /dns/check` 回目前的 A 紀錄與應指向的 IP；後台直接呼叫，前台走 `/powercloud/sites/{id}/domain-check`（先計次、再確認歸屬），⛔ 不可拿掉歸屬確認與次數限制，否則會變成任何客戶都能用的 DNS 查詢工具。判斷在 `DomainChange/domainCheck.ts`（不依賴 React，`pnpm test:js` 測試）：已指對直接送出；其餘（未指對、沒有紀錄、CDN 代理、網域被其他網站使用、無法檢查）先在視窗顯示結果，按「仍要變更」照樣送出。主機端不會回報代理，由前端比對 Cloudflare 公布的 IP 範圍；走代理的網域主機端一定會擋下，所以文案要請客戶先關閉代理。主機端把查詢失敗也回成空陣列，「沒有紀錄」因此不能說成網域不存在。舊架構（WPCD）沒有檢查端點，只在視窗顯示應指向的 IP。

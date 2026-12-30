@@ -29,9 +29,13 @@ import { useEffect, useRef, useState } from 'react'
 
 import { axios } from '@/api'
 import {
+	DOMAIN_CHECK_TIMEOUT_MS,
 	DomainChangeStatus,
+	DomainCheckAlert,
+	TDomainCheckResponse,
 	TDomainChange,
 	useDomainChanges,
+	useDomainCheck,
 } from '@/components/DomainChange'
 import { globalLoadingAtom } from '@/pages/UserApp/atom'
 import { getErrorMessage, kebab } from '@/utils'
@@ -142,6 +146,7 @@ const Powercloud = () => {
 	const [isChangeDomainModalOpen, setIsChangeDomainModalOpen] = useState(false)
 	const [selectedWebsite, setSelectedWebsite] = useState<IWebsite | null>(null)
 	const [form] = Form.useForm()
+	const domainCheck = useDomainCheck()
 
 	/**
 	 * 開啟變更域名 Modal
@@ -151,27 +156,53 @@ const Powercloud = () => {
 		setSelectedWebsite(website)
 		setIsChangeDomainModalOpen(true)
 		form.setFieldsValue({ newDomain: '' })
+		domainCheck.reset()
 	}
 
-	/** 送出變更域名（前置表單驗證後觸發 mutation） */
-	const handleChangeDomain = () => {
-		form.validateFields().then((values) => {
-			if (selectedWebsite) {
-				setIsChangeDomainModalOpen(false)
-				domainChanges.submit(
-					toChangeTarget(selectedWebsite),
-					values.newDomain,
-					async () => {
-						const response = await axios.post<{ request_id?: string }>(
-							`${SITES_PATH}/${selectedWebsite.id}/domain`,
-							{ domain: values.newDomain }
-						)
-						return response.data?.request_id
-					}
-				)
-				form.resetFields()
-			}
+	const closeChangeDomainModal = () => {
+		setIsChangeDomainModalOpen(false)
+		form.resetFields()
+		domainCheck.reset()
+	}
+
+	const submitChangeDomain = (website: IWebsite, newDomain: string) => {
+		closeChangeDomainModal()
+		domainChanges.submit(toChangeTarget(website), newDomain, async () => {
+			const response = await axios.post<{ request_id?: string }>(
+				`${SITES_PATH}/${website.id}/domain`,
+				{ domain: newDomain }
+			)
+			return response.data?.request_id
 		})
+	}
+
+	/** 先檢查網域指向；已指對就直接送出，否則顯示結果 */
+	const handleCheckDomain = async () => {
+		const values = await form.validateFields().catch(() => null)
+		if (!values || !selectedWebsite) return
+		const website = selectedWebsite
+		const newDomain: string = values.newDomain
+
+		const isReady = await domainCheck.run(website.ipAddress, () =>
+			axios.post<TDomainCheckResponse>(
+				`${SITES_PATH}/${website.id}/domain-check`,
+				{ domain: newDomain },
+				{ timeout: DOMAIN_CHECK_TIMEOUT_MS }
+			)
+		)
+		if (isReady) submitChangeDomain(website, newDomain)
+	}
+
+	/** 看過檢查結果後仍要送出，不擋住 */
+	const handleChangeDomain = async () => {
+		if (!domainCheck.result) {
+			handleCheckDomain()
+			return
+		}
+		const values = await form.validateFields().catch(() => null)
+		if (values && selectedWebsite) {
+			submitChangeDomain(selectedWebsite, values.newDomain)
+		}
 	}
 
 	const websites = data?.data?.data || []
@@ -464,14 +495,12 @@ const Powercloud = () => {
 			<Modal
 				title="變更域名 (Domain Name)"
 				open={isChangeDomainModalOpen}
-				onCancel={() => {
-					setIsChangeDomainModalOpen(false)
-					form.resetFields()
-				}}
+				onCancel={closeChangeDomainModal}
 				onOk={handleChangeDomain}
-				okText="確認變更域名"
+				okText={domainCheck.result ? '仍要變更' : '確認變更域名'}
 				cancelText="取消"
-				okButtonProps={{ danger: true }}
+				// 不用 confirmLoading：檢查時會連「取消」一起擋住
+				okButtonProps={{ danger: true, loading: domainCheck.isChecking }}
 				getContainer={() => containerRef.current as HTMLElement}
 			>
 				<Form form={form} layout="vertical" className="mt-8">
@@ -506,8 +535,17 @@ const Powercloud = () => {
 							},
 						]}
 					>
-						<Input placeholder="example.com" />
+						<Input
+							placeholder="example.com"
+							disabled={domainCheck.isChecking}
+							onChange={domainCheck.reset}
+						/>
 					</Form.Item>
+					<DomainCheckAlert
+						result={domainCheck.result}
+						isChecking={domainCheck.isChecking}
+						onRecheck={handleCheckDomain}
+					/>
 				</Form>
 			</Modal>
 		</div>

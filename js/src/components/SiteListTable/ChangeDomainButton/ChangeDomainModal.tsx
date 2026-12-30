@@ -29,7 +29,7 @@ export const ChangeDomainModal = ({
       <Form form={form} layout="vertical" className="mt-8">
         <Alert
           message="提醒："
-          description="請先將網域DNS設定中的A紀錄(A Record) 指向 [ip]，再變更網域"
+          description={`請先將網域DNS設定中的A紀錄(A Record) 指向 ${chosenRecord?.ipv4 || '網站的 IP'}，再變更網域`}
           type="info"
           showIcon
         />
