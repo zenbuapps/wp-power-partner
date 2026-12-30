@@ -723,9 +723,10 @@ class SiteOwnershipDisableTest extends TestCase {
 		$this->storage = $storage;
 		\add_filter( 'woocommerce_can_subscription_be_updated_to_pending-cancel', '__return_true' );
 		\add_filter( 'woocommerce_can_subscription_be_updated_to_on-hold', '__return_true' );
-		foreach ( [ 'pending-cancel', 'on-hold' ] as $status ) {
+		// 兩輪各用一個網站：前一輪的停用還沒確認結果，同一個網站會等它
+		foreach ( [ 'pending-cancel' => self::X, 'on-hold' => self::Y ] as $status => $site_id ) {
 			$this->closed = [];
-			$id           = $this->create_subscription( [ self::X ] );
+			$id           = $this->create_subscription( [ $site_id ] );
 			$this->set_status( $id, 'cancelled' );
 			$subscription = \wcs_get_subscription( $id );
 			$subscription->update_dates( [ 'end' => gmdate( 'Y-m-d H:i:s', time() + 20 * DAY_IN_SECONDS ) ] );
@@ -736,7 +737,7 @@ class SiteOwnershipDisableTest extends TestCase {
 			$this->assertStringContainsString( '未停用網站：訂閱目前不是已取消或已過期', $this->notes( $id ) );
 
 			// 之後真的結束時會重新排程，不會漏停
-			$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $id ), $status );
+			$this->assertSame( [ 'stop ' . $site_id ], $this->cancel( $id ), $status );
 		}
 	}
 
