@@ -23,6 +23,7 @@
 		"env:start": "npx wp-env start",
 		"env:stop": "npx wp-env stop",
 		"env:destroy": "npx wp-env destroy",
+		"test:js": "node --test tests/js/domainChange.test.mjs",
 		"test:phpunit": "npx wp-env run tests-cli --env-cwd=wp-content/plugins/power-partner -- vendor/bin/phpunit -c phpunit.xml.dist --testsuite Integration --colors=always --testdox --verbose"
 	},
 	"dependencies": {

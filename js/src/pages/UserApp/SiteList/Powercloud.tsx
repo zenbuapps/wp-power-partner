@@ -2,7 +2,6 @@ import {
 	EditOutlined,
 	GlobalOutlined,
 	LinkOutlined,
-	LoadingOutlined,
 	PlayCircleOutlined,
 	ReloadOutlined,
 	StopOutlined,
@@ -25,11 +24,15 @@ import {
 	Typography,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { isAxiosError } from 'axios'
 import { useSetAtom } from 'jotai'
 import { useEffect, useRef, useState } from 'react'
 
 import { axios } from '@/api'
+import {
+	DomainChangeStatus,
+	TDomainChange,
+	useDomainChanges,
+} from '@/components/DomainChange'
 import { globalLoadingAtom } from '@/pages/UserApp/atom'
 import { getErrorMessage, kebab } from '@/utils'
 
@@ -40,6 +43,8 @@ const statusColorMap: Record<string, string> = {
 	running: 'success',
 	stopped: 'warning',
 	deleting: 'error',
+	updating: 'processing',
+	error: 'error',
 }
 
 const statusTextMap: Record<string, string> = {
@@ -47,21 +52,12 @@ const statusTextMap: Record<string, string> = {
 	running: '運行中',
 	stopped: '已停止',
 	deleting: '刪除中',
+	updating: '處理中',
+	error: '異常',
 }
 
 /** 本站 proxy 的路徑：瀏覽器不持有 PowerCloud API key，歸屬與欄位都由 PHP 決定 */
 const SITES_PATH = `/${kebab}/powercloud/sites`
-
-/** 這些錯誤代表操作確定沒有成功；其他情況（逾時、閘道錯誤）操作可能仍在進行 */
-const DEFINITE_FAILURE_CODES = [
-	'not_owner',
-	'invalid_domain',
-	'pp_upstream_error',
-]
-
-const isDefiniteFailure = (error: unknown): boolean =>
-	isAxiosError<{ code?: string }>(error) &&
-	DEFINITE_FAILURE_CODES.includes(error.response?.data?.code ?? '')
 
 /** 欄位由 CustomerSites::PUBLIC_FIELDS 決定 */
 interface IWebsite {
@@ -77,18 +73,12 @@ interface IWebsite {
 	ipAddress: string
 	memo?: string
 	createdAt: string
+	domainChange: TDomainChange
 }
 
 interface IWebsiteResponse {
 	data: IWebsite[]
 	total: number
-}
-
-/** 變更域名 mutation variables（oldDomain 用於產生通知明細文案） */
-type TChangeDomainVariables = {
-	id: string
-	oldDomain: string
-	newDomain: string
 }
 
 const getDomain = (website: IWebsite): string => {
@@ -104,7 +94,15 @@ const getDomain = (website: IWebsite): string => {
 const Powercloud = () => {
 	const setGlobalLoading = useSetAtom(globalLoadingAtom)
 
-	const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
+	const {
+		data,
+		isLoading,
+		isError,
+		error,
+		refetch,
+		isFetching,
+		dataUpdatedAt,
+	} = useQuery({
 		queryKey: ['powercloud-websites-user'],
 		queryFn: () => axios.get<IWebsiteResponse>(SITES_PATH),
 	})
@@ -146,60 +144,6 @@ const Powercloud = () => {
 	const [form] = Form.useForm()
 
 	/**
-	 * 變更域名 mutation（詳細進度通知）
-	 * 使用相同 notification key（`cd-${id}`）讓進行中通知被成功/失敗覆蓋
-	 */
-	const { mutate: changeDomain, isPending: isChangingDomain } = useMutation({
-		mutationFn: ({ id, newDomain }: TChangeDomainVariables) => {
-			return axios.post(`${SITES_PATH}/${id}/domain`, {
-				domain: newDomain,
-			})
-		},
-		onMutate: ({ id, oldDomain, newDomain }: TChangeDomainVariables) => {
-			setIsChangeDomainModalOpen(false)
-			api.open({
-				key: `cd-${id}`,
-				duration: 0,
-				icon: <LoadingOutlined className="text-primary" />,
-				message: '域名變更中...',
-				description: `正在將 ${oldDomain} 變更為 ${newDomain}，網域變更有可能需要等待 2~3 分鐘左右的時間，請先不要關閉視窗`,
-			})
-		},
-		onSuccess: (
-			_data,
-			{ id, oldDomain, newDomain }: TChangeDomainVariables
-		) => {
-			api.success({
-				key: `cd-${id}`,
-				message: '域名變更成功',
-				description: `${oldDomain} 已成功變更為 ${newDomain}`,
-			})
-			refetch()
-			form.resetFields()
-		},
-		onError: (
-			mutationError,
-			{ id, oldDomain, newDomain }: TChangeDomainVariables
-		) => {
-			// 網域變更可能要數分鐘，閘道逾時不代表失敗，不能告訴客戶「失敗」讓他重送
-			if (!isDefiniteFailure(mutationError)) {
-				api.warning({
-					key: `cd-${id}`,
-					message: '域名變更結果未確認',
-					description: `${newDomain} 的變更可能仍在處理中，請數分鐘後重新整理列表確認`,
-				})
-				return
-			}
-
-			api.error({
-				key: `cd-${id}`,
-				message: '域名變更失敗',
-				description: `${oldDomain} 變更為 ${newDomain} 失敗`,
-			})
-		},
-	})
-
-	/**
 	 * 開啟變更域名 Modal
 	 * @param website 目標站台
 	 */
@@ -213,16 +157,63 @@ const Powercloud = () => {
 	const handleChangeDomain = () => {
 		form.validateFields().then((values) => {
 			if (selectedWebsite) {
-				changeDomain({
-					id: selectedWebsite.id,
-					oldDomain: getDomain(selectedWebsite),
-					newDomain: values.newDomain,
-				})
+				setIsChangeDomainModalOpen(false)
+				domainChanges.submit(
+					toChangeTarget(selectedWebsite),
+					values.newDomain,
+					async () => {
+						const response = await axios.post<{ request_id?: string }>(
+							`${SITES_PATH}/${selectedWebsite.id}/domain`,
+							{ domain: values.newDomain }
+						)
+						return response.data?.request_id
+					}
+				)
+				form.resetFields()
 			}
 		})
 	}
 
 	const websites = data?.data?.data || []
+
+	const toChangeTarget = (website: IWebsite) => ({
+		id: website.id,
+		domain: getDomain(website),
+		change: website.domainChange,
+	})
+	const domainChanges = useDomainChanges({
+		sites: websites.map(toChangeTarget),
+		dataUpdatedAt,
+		isError,
+		refetch,
+	})
+
+	const { mutate: dismissDomainFailure } = useMutation({
+		mutationFn: (id: string) =>
+			axios.post(`${SITES_PATH}/${id}/domain-failure/dismiss`),
+		onSuccess: () => refetch(),
+		onError: (mutationError) => {
+			api.error({
+				message: '關閉提示失敗',
+				description: getErrorMessage(mutationError, '請稍後再試'),
+			})
+		},
+	})
+
+	const handleDismissDomainChange = (website: IWebsite) => {
+		domainChanges.forget(website.id)
+		if (website.domainChange.failure) dismissDomainFailure(website.id)
+	}
+
+	/** 換網域失敗後網站可能停在「異常」，要讓客戶能重新送出 */
+	const canChangeDomain = (website: IWebsite) => {
+		const state = domainChanges.states[website.id]?.type
+		if (state === 'pending') return false
+		return (
+			website.status === 'running' ||
+			(website.status === 'error' && state === 'failed')
+		)
+	}
 
 	useEffect(() => {
 		if (!isLoading) {
@@ -250,6 +241,10 @@ const Powercloud = () => {
 						<LinkOutlined /> {getDomain(record)}
 					</Link>
 					<Text className="text-xs text-gray-500">{name}</Text>
+					<DomainChangeStatus
+						state={domainChanges.states[record.id]}
+						onDismiss={() => handleDismissDomainChange(record)}
+					/>
 				</Space>
 			),
 		},
@@ -348,7 +343,7 @@ const Powercloud = () => {
 								type="link"
 								size="small"
 								icon={<EditOutlined />}
-								disabled={record.status !== 'running'}
+								disabled={!canChangeDomain(record)}
 								onClick={() => handleShowChangeDomainModal(record)}
 							/>
 						</Tooltip>
@@ -413,8 +408,8 @@ const Powercloud = () => {
 		)
 	}
 
-	// 載入失敗不可顯示成「尚無網站」
-	if (isError) {
+	// 載入失敗不可顯示成「尚無網站」；已有列表時（自動查詢失敗）保留列表，由各站顯示「目前查不到結果」
+	if (isError && !data) {
 		return (
 			<Alert
 				type="error"
@@ -455,7 +450,7 @@ const Powercloud = () => {
 				columns={columns}
 				dataSource={websites}
 				rowKey="id"
-				loading={isFetching}
+				loading={isFetching && !domainChanges.isPolling}
 				scroll={{ x: 1000 }}
 				pagination={{
 					showSizeChanger: true,
@@ -474,7 +469,6 @@ const Powercloud = () => {
 					form.resetFields()
 				}}
 				onOk={handleChangeDomain}
-				confirmLoading={isChangingDomain}
 				okText="確認變更域名"
 				cancelText="取消"
 				okButtonProps={{ danger: true }}
