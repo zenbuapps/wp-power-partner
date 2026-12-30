@@ -67,17 +67,12 @@ abstract class SiteStarter {
 
 		$site  = SiteHost::find( $subscription, $site_id );
 		$label = SiteState::label( $site_id );
-		// 本站停的、或停用已送出還沒有結果時，才需要繼續追蹤
-		$is_tracked = $state['is_ours'] || in_array( $state['step'], [ SiteState::STEP_VERIFYING, SiteState::STEP_STARTING ], true );
-
 		if ( null === $site ) {
-			$is_tracked
-			? self::retry( $subscription, $site_id, $state, '查不到網站目前狀態' )
-			: self::leave( $subscription, $site_id, "{$label}，查不到網站目前狀態" );
+			self::retry( $subscription, $site_id, $state, '查不到網站目前狀態' );
 			return;
 		}
 
-		if ( $is_tracked && ( '' !== $site['action'] || 'updating' === $site['status'] ) ) {
+		if ( '' !== $site['action'] || ! in_array( $site['status'], [ 'running', 'stopped', 'error' ], true ) ) {
 			// 看到自己送出的停用正在執行，就確定是本站停的
 			$is_our_stop = 'STOP' === $site['action'] && ( $state['was_open'] || ( '' !== $state['request_id'] && $state['request_id'] === $site['request_id'] ) );
 			self::retry(
@@ -92,12 +87,13 @@ abstract class SiteStarter {
 			return;
 		}
 
-		if ( ! in_array( $site['status'], [ 'stopped', 'error' ], true ) ) {
+		if ( 'running' === $site['status'] ) {
 			if ( SiteState::is_running( $site_id, $state ) ) {
 				self::retry( $subscription, $site_id, $state, '停用可能還在進行' );
 				return;
 			}
 			SiteState::clear( $subscription, $site_id );
+			SiteDisabler::forget_stop( $site_id, $subscription->get_id() );
 			if ( SiteState::STEP_STARTING === $state['step'] && $state['is_ours'] ) {
 				SiteState::note( $subscription, "已重新啟用網站，{$label}" );
 			}
@@ -124,6 +120,8 @@ abstract class SiteStarter {
 	/**
 	 * 更新前的版本停用網站時沒有留下進度，改看訂單備註：最近一次排程停用之後，是否停用過這個網站
 	 *
+	 * 備註在 v3.3.9 以前的開頭是「停用網站，」，之後是「已停用網站，」；「停用網站失敗，」不算。
+	 *
 	 * @param \WC_Subscription $subscription 訂閱
 	 * @param string           $site_id      網站 id
 	 * @return bool
@@ -135,7 +133,7 @@ abstract class SiteStarter {
 			if ( str_starts_with( $content, '已排程停用網站' ) || str_starts_with( $content, '已重新啟用網站' ) || str_starts_with( $content, '網站已手動' ) ) {
 				return false;
 			}
-			if ( preg_match( '/^已停用網站，.*(網站ID|websiteId): ' . preg_quote( $site_id, '/' ) . '$/D', trim( $content ) ) ) {
+			if ( preg_match( '/^(已)?停用網站，.*(網站ID|websiteId): ' . preg_quote( $site_id, '/' ) . '$/D', trim( $content ) ) ) {
 				return true;
 			}
 		}
@@ -204,6 +202,7 @@ abstract class SiteStarter {
 			case SiteHost::DONE:
 			case SiteHost::ALREADY:
 				SiteState::clear( $subscription, $site_id );
+				SiteDisabler::forget_stop( $site_id, $subscription_id );
 				SiteState::note( $subscription, "已重新啟用網站，{$label}" );
 				return;
 			case SiteHost::ACCEPTED:

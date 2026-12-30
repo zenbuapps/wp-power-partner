@@ -59,6 +59,8 @@ import {
 	fetchEndedSiteIds,
 	getPowercloudOpenState,
 	isWpcdSiteId,
+	restoreDisableRetry,
+	startWithRestore,
 	MissingSitesNote,
 	pickEndedSites,
 	SiteSubscriptionFlag,
@@ -264,10 +266,19 @@ const PowercloudContent = () => {
 
 	const { mutate: startWebsite } = useMutation({
 		mutationFn: (id: string) => {
-			return cancelDisableRetry(id).then(() =>
-				powerCloudInstance.patch(`/wordpress/${id}/start`)
-			)
+			return startWithRestore({
+				cancel: () => cancelDisableRetry(id),
+				start: () => powerCloudInstance.patch(`/wordpress/${id}/start`),
+				restore: (token, rejected, startError) =>
+					restoreDisableRetry({
+						site_id: id,
+						token,
+						reason: getErrorMessage(startError, ''),
+						rejected,
+					}),
+			})
 		},
+		onError: () => refetchSiteSubscriptions(),
 	})
 
 	const { mutate: stopWebsite } = useMutation({

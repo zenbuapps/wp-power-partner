@@ -43,8 +43,26 @@ export const fetchEndedSiteIds = async (): Promise<string[]> => {
 	return data.site_ids
 }
 
-/** 手動啟用或停止新架構網站前呼叫：之後不再自動停用或打開。失敗時不擋住操作，重試前仍會再查主機端狀態 */
-export const cancelDisableRetry = (siteId: string) =>
+/**
+ * 手動啟用或停止新架構網站前呼叫：之後不再自動停用或打開。失敗時不擋住操作，重試前仍會再查主機端狀態
+ *
+ * @return 啟用失敗時還原用的 token
+ */
+export const cancelDisableRetry = (siteId: string): Promise<string | null> =>
 	axios
-		.post(`/${kebab}/site-disable-retry/cancel`, { site_id: siteId })
+		.post<{ token?: string }>(`/${kebab}/site-disable-retry/cancel`, {
+			site_id: siteId,
+		})
+		.then(({ data }) => data.token ?? null)
+		.catch(() => null)
+
+/** 手動啟用失敗後呼叫：留下訂單備註，並恢復原本的自動處理 */
+export const restoreDisableRetry = (params: {
+	site_id: string
+	token: string | null
+	reason: string
+	rejected: boolean
+}) =>
+	axios
+		.post(`/${kebab}/site-disable-retry/restore`, params)
 		.catch(() => null)

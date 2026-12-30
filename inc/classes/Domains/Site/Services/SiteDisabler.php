@@ -31,6 +31,9 @@ abstract class SiteDisabler {
 	/** @var int 距離上次確定還沒停用超過幾秒，就分不出「沒停成」與「停用後又被打開」，不再重試 */
 	const CONFIRM_WINDOW = 1800;
 
+	/** @var int 送出停用之前，網站還在處理中或查不到狀態時，最多先等幾次 */
+	const MAX_WAITS = 6;
+
 	/**
 	 * 註冊確認結果與重試的 callback
 	 *
@@ -143,30 +146,95 @@ abstract class SiteDisabler {
 	 * 有人從本站手動啟用或停用網站：以人的決定為準，不再自動停用，恢復時也不自動打開
 	 *
 	 * @param string $site_id 網站 id
+	 * @return array<int, State|null> 被改動的訂閱 id => 原本的進度，啟用失敗時交給 on_manual_start_failed() 還原
+	 */
+	public static function on_manual_toggle( string $site_id ): array {
+		$previous = self::forget_stop( $site_id );
+		foreach ( $previous as $subscription_id => $state ) {
+			$subscription = \wcs_get_subscription( $subscription_id );
+			if ( $subscription && $state && SiteState::STEP_DONE !== $state['step'] && LiveBinding::is_ended( $subscription ) ) {
+				SiteState::note( $subscription, "網站已手動啟用或停用，不再自動停用：{$site_id}" );
+			}
+		}
+		return $previous;
+	}
+
+	/**
+	 * 手動啟用失敗：留下備註，並恢復手動操作之前的自動處理
+	 *
+	 * 訂閱已結束、而且沒有收到明確回應時不恢復：網站可能已經打開，重試會把它停掉。
+	 *
+	 * @param string                 $site_id     網站 id
+	 * @param array<int, State|null> $previous    on_manual_toggle() 回傳的原進度
+	 * @param string                 $reason      失敗原因
+	 * @param bool                   $is_rejected 主機端明確拒絕，網站沒有被啟用
 	 * @return void
 	 */
-	public static function on_manual_toggle( string $site_id ): void {
+	public static function on_manual_start_failed( string $site_id, array $previous, string $reason, bool $is_rejected ): void {
 		foreach ( LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [] as $subscription_id ) {
 			$subscription = SiteState::reload( $subscription_id );
 			if ( ! $subscription ) {
 				continue;
 			}
 
+			$note     = '手動啟用網站失敗，' . SiteState::label( $site_id ) . '（' . ( $reason ?: '沒有收到明確回應' ) . '）';
+			$is_ended = LiveBinding::is_ended( $subscription );
+			$current  = SiteState::get( $subscription, $site_id );
+			// 手動操作之後又有新的進度，就以新的為準
+			$is_untouched = $is_ended ? $current && SiteState::STEP_DONE === $current['step'] && ! $current['is_ours'] : ! $current;
+			if ( array_key_exists( $subscription_id, $previous ) && $is_untouched && ( $is_rejected || ! $is_ended ) ) {
+				$state = $previous[ $subscription_id ];
+				if ( ! $state ) {
+					SiteState::clear( $subscription, $site_id );
+				} elseif ( $state['next_at'] ) {
+					SiteState::schedule( $subscription, $site_id, $state, max( 60, $state['next_at'] - time() ) );
+					$note .= '，已恢復自動重試';
+				} else {
+					SiteState::save( $subscription, $site_id, $state );
+				}
+			}
+			SiteState::note( $subscription, $note, 'error' );
+		}
+	}
+
+	/**
+	 * 網站已經打開，或改由人決定：清除「是本站停的」紀錄，之後不再因為這次停用而自動打開或停用
+	 *
+	 * 已結束的訂閱要留下「處理過」，否則更新前的停用備註會讓它恢復時又打開一次。
+	 *
+	 * @param string   $site_id   網站 id
+	 * @param int|null $opened_by 因哪一筆訂閱恢復而打開；null 代表有人手動操作
+	 * @return array<int, State|null> 被改動的訂閱 id => 原本的進度
+	 */
+	public static function forget_stop( string $site_id, ?int $opened_by = null ): array {
+		$previous = [];
+		foreach ( LiveBinding::find_bound( SiteSync::LINKED_SITE_IDS_META_KEY, $site_id ) ?? [] as $subscription_id ) {
+			$subscription = $subscription_id === $opened_by ? null : SiteState::reload( $subscription_id );
+			if ( ! $subscription ) {
+				continue;
+			}
+
 			$state = SiteState::get( $subscription, $site_id );
+			if ( null !== $opened_by && SiteState::STEP_VERIFYING === ( $state['step'] ?? '' ) ) {
+				// 這筆的停用還沒有結果，網站可能等一下才停下來：留給它確認結果後再打開
+				continue;
+			}
 			if ( ! LiveBinding::is_ended( $subscription ) ) {
 				if ( $state ) {
 					SiteState::clear( $subscription, $site_id );
+					$previous[ $subscription_id ] = $state;
 				}
 				continue;
 			}
-			if ( ! $state && ! SiteStarter::was_stopped_by_old_version( $subscription, $site_id ) ) {
-				continue;
-			}
-			self::mark_done( $subscription, $site_id, false );
-			if ( $state && SiteState::STEP_DONE !== $state['step'] ) {
-				SiteState::note( $subscription, "網站已手動啟用或停用，不再自動停用：{$site_id}" );
+			$is_stopped = $state
+			? SiteState::STEP_DONE !== $state['step'] || $state['is_ours']
+			: SiteStarter::was_stopped_by_old_version( $subscription, $site_id );
+			if ( $is_stopped ) {
+				self::mark_done( $subscription, $site_id, false );
+				$previous[ $subscription_id ] = $state;
 			}
 		}
+		return $previous;
 	}
 
 	/**
@@ -206,13 +274,30 @@ abstract class SiteDisabler {
 			self::finish( $subscription, $site_id, "網站已是停用狀態，{$site_id}", $state['is_ours'] );
 			return;
 		}
+
+		// 上一輪停用的網站還沒確定打開：只有看到它開著，才能說不是本站停的
+		$is_settled = $site && '' === $site['action'] && in_array( $site['status'], [ 'running', 'error' ], true );
+		if ( $state['is_ours'] && ! $is_settled && $state['failures'] < self::MAX_WAITS ) {
+			SiteState::schedule(
+				$subscription,
+				$site_id,
+				[
+					...$state,
+					'failures' => $state['failures'] + 1,
+				],
+				SiteState::VERIFY_DELAY
+			);
+			return;
+		}
+		$is_running = $is_settled && 'running' === $site['status'];
 		self::send(
 			$subscription,
 			$site_id,
 			[
 				...$state,
+				'failures' => 0,
 				'was_open' => 'running' === ( $site['status'] ?? '' ),
-				'is_ours'  => false,
+				'is_ours'  => $state['is_ours'] && ! $is_running,
 			]
 		);
 	}
@@ -325,7 +410,7 @@ abstract class SiteDisabler {
 			...$sending,
 			'request_id' => $result['request_id'],
 			'sent_at'    => $is_unknown ? $sending['sent_at'] : 0,
-			'is_ours'    => in_array( $result['outcome'], [ SiteHost::DONE, SiteHost::ACCEPTED ], true ),
+			'is_ours'    => $state['is_ours'] || in_array( $result['outcome'], [ SiteHost::DONE, SiteHost::ACCEPTED ], true ),
 		];
 
 		if ( ! LiveBinding::is_ended( $subscription ) ) {
@@ -422,7 +507,7 @@ abstract class SiteDisabler {
 
 		if ( '' === $site['error'] && '' !== $state['request_id'] ) {
 			// 主機端收下的停用沒有留下錯誤，代表成功過，之後又被啟動
-			self::finish( $subscription, $site_id, "網站停用後又被啟動，不再自動停用，{$label}", false );
+			self::finish( $subscription, $site_id, "網站停用後又被啟動，不再自動停用，{$label}", $state['is_ours'] && 'running' !== $site['status'] );
 			return;
 		}
 
@@ -448,7 +533,7 @@ abstract class SiteDisabler {
 			'sent_at'    => 0,
 			'seen_at'    => 0,
 			'error'      => $site['error'],
-			'is_ours'    => false,
+			'is_ours'    => $state['is_ours'] && 'running' !== $site['status'],
 		];
 		self::fail( $subscription, $site_id, $state, $reason, "停用網站失敗，{$label}（{$reason}）" );
 	}
@@ -469,8 +554,8 @@ abstract class SiteDisabler {
 		}
 
 		if ( 'stopped' === $site['status'] ) {
-			// 上次明確失敗，之後才停下來：不是本站停的
-			self::finish( $subscription, $site_id, '網站已是停用狀態，' . SiteState::label( $site_id ), false );
+			// 上次明確失敗，之後才停下來：不是這次停的，只保留更早就確定的紀錄
+			self::finish( $subscription, $site_id, '網站已是停用狀態，' . SiteState::label( $site_id ), $state['is_ours'] );
 			return null;
 		}
 
@@ -483,6 +568,7 @@ abstract class SiteDisabler {
 			...$state,
 			'error'    => $site['error'],
 			'was_open' => 'running' === $site['status'],
+			'is_ours'  => $state['is_ours'] && 'running' !== $site['status'],
 		];
 	}
 

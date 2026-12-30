@@ -139,5 +139,33 @@ export const pickEndedSites = <T>(
 	}
 }
 
+/**
+ * 手動啟用：先取消自動處理，啟用失敗時留備註並還原。
+ * 只有 4xx 算明確拒絕；5xx 或沒有回應時網站可能已經在啟用，不可恢復自動停用。
+ */
+export const startWithRestore = async <T>({
+	cancel,
+	start,
+	restore,
+}: {
+	cancel: () => Promise<string | null>
+	start: () => Promise<T>
+	restore: (
+		token: string | null,
+		isRejected: boolean,
+		error: unknown
+	) => Promise<unknown>
+}): Promise<T> => {
+	const token = await cancel()
+	try {
+		return await start()
+	} catch (error) {
+		const status =
+			(error as { response?: { status?: number } })?.response?.status ?? 0
+		await restore(token, status >= 400 && status < 500, error)
+		throw error
+	}
+}
+
 /** 純數字是舊架構的網站，其餘是新架構 */
 export const isWpcdSiteId = (id: string) => /^\d+$/.test(id)

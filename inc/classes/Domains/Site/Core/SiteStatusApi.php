@@ -18,12 +18,17 @@ use J7\PowerPartner\ShopSubscription;
  * 後台網站列表：網站對應的訂閱是否已結束、預計何時停用、停用失敗的原因（issue #62）
  *
  * 只讀本站資料，不向主機端查詢；網站是否還開著由列表本身的資料判斷。
+ *
+ * @phpstan-import-type State from SiteState
  */
 final class SiteStatusApi {
 	use \J7\WpUtils\Traits\SingletonTrait;
 
 	/** @var int 一次最多查幾個網站（列表每頁最多 100 筆） */
 	const MAX_SITE_IDS = 100;
+
+	/** 手動啟用之前的進度，後面接 token */
+	private const PREVIOUS_TRANSIENT_PREFIX = 'pp_site_manual_start_';
 
 	/** 訂閱已結束，停用還沒完成 */
 	private const STOP_STEPS = [ SiteState::STEP_VERIFYING, SiteState::STEP_RETRYING, SiteState::STEP_FAILED ];
@@ -43,9 +48,10 @@ final class SiteStatusApi {
 	 */
 	public function register_routes(): void {
 		$routes = [
-			'site-subscriptions'        => [ 'GET', [ $this, 'get_site_subscriptions_callback' ] ],
-			'ended-sites'               => [ 'GET', [ $this, 'get_ended_sites_callback' ] ],
-			'site-disable-retry/cancel' => [ 'POST', [ $this, 'post_cancel_retry_callback' ] ],
+			'site-subscriptions'         => [ 'GET', [ $this, 'get_site_subscriptions_callback' ] ],
+			'ended-sites'                => [ 'GET', [ $this, 'get_ended_sites_callback' ] ],
+			'site-disable-retry/cancel'  => [ 'POST', [ $this, 'post_cancel_retry_callback' ] ],
+			'site-disable-retry/restore' => [ 'POST', [ $this, 'post_restore_retry_callback' ] ],
 		];
 		foreach ( $routes as $path => [ $method, $callback ] ) {
 			\register_rest_route(
@@ -120,13 +126,59 @@ final class SiteStatusApi {
 	 * 後台新架構的啟用由瀏覽器直接呼叫主機端，要另外告訴本站，重試才不會把剛打開的網站停掉。
 	 *
 	 * @param \WP_REST_Request $request site_id 網站 id
-	 * @return \WP_REST_Response
+	 * @return \WP_REST_Response 帶 token，啟用失敗時交給 restore 還原
 	 */
 	public function post_cancel_retry_callback( \WP_REST_Request $request ): \WP_REST_Response {
 		$site_id = $request->get_param( 'site_id' );
+		$token   = \wp_generate_uuid4();
 		if ( is_string( $site_id ) && '' !== $site_id ) {
-			SiteDisabler::on_manual_toggle( $site_id );
+			$previous = [
+				'site_id' => $site_id,
+				'states'  => SiteDisabler::on_manual_toggle( $site_id ),
+			];
+			\set_transient( self::PREVIOUS_TRANSIENT_PREFIX . $token, $previous, HOUR_IN_SECONDS );
 		}
+		return new \WP_REST_Response(
+			[
+				'success' => true,
+				'token'   => $token,
+			],
+			200
+		);
+	}
+
+	/**
+	 * 手動啟用失敗後，留下訂單備註，並恢復取消前的自動處理
+	 *
+	 * @param \WP_REST_Request $request site_id 網站 id、token 取消時拿到的、reason 失敗原因、rejected 主機端是否明確拒絕
+	 * @return \WP_REST_Response
+	 */
+	public function post_restore_retry_callback( \WP_REST_Request $request ): \WP_REST_Response {
+		$site_id = $request->get_param( 'site_id' );
+		if ( ! is_string( $site_id ) || '' === $site_id ) {
+			return new \WP_REST_Response(
+				[
+					'code'    => 'pp_missing_site_id',
+					'message' => '缺少網站 id',
+				],
+				400
+			);
+		}
+
+		$token    = $request->get_param( 'token' );
+		$reason   = $request->get_param( 'reason' );
+		$previous = false;
+		if ( is_string( $token ) && \wp_is_uuid( $token ) ) {
+			/** @var array{site_id: string, states: array<int, State|null>}|false $previous */
+			$previous = \get_transient( self::PREVIOUS_TRANSIENT_PREFIX . $token );
+			\delete_transient( self::PREVIOUS_TRANSIENT_PREFIX . $token );
+		}
+		SiteDisabler::on_manual_start_failed(
+			$site_id,
+			$previous && $site_id === $previous['site_id'] ? $previous['states'] : [],
+			is_string( $reason ) ? mb_substr( \sanitize_text_field( $reason ), 0, 200 ) : '',
+			in_array( $request->get_param( 'rejected' ), [ true, 'true', '1', 1 ], true )
+		);
 		return new \WP_REST_Response( [ 'success' => true ], 200 );
 	}
 

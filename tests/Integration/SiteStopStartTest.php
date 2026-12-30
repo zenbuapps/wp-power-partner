@@ -570,7 +570,10 @@ class SiteStopStartTest extends TestCase {
 		$rows = [];
 		foreach ( [ self::WPCD => '網站ID', self::CLOUD => 'websiteId' ] as $site_id => $label ) {
 			foreach ( [ '直接恢復' => [ 'active' ], '先變成待取消' => [ 'pending-cancel', 'active' ] ] as $name => $path ) {
-				$rows[ "{$label}，{$name}" ] = [ (string) $site_id, $label, $path ];
+				// v3.0.27～v3.3.9 沒有「已」字
+				foreach ( [ '已停用網站', '停用網站' ] as $text ) {
+					$rows[ "{$text}，{$label}，{$name}" ] = [ (string) $site_id, "{$text}，訂閱ID: 1，上層訂單號碼: 1，{$label}: {$site_id}", $path ];
+				}
 			}
 		}
 		return $this->with_storages( $rows );
@@ -580,12 +583,12 @@ class SiteStopStartTest extends TestCase {
 	 * @dataProvider old_versions
 	 * @param array<int, string> $path 恢復經過的狀態
 	 */
-	public function test_更新前就停用的網站_恢復時仍會打開( string $storage, string $site_id, string $label, array $path ): void {
+	public function test_更新前就停用的網站_恢復時仍會打開( string $storage, string $site_id, string $note, array $path ): void {
 		$this->storage = $storage;
 		$id            = $this->create_subscription( [ $site_id ] );
 		$this->set_status( $id, 'cancelled' );
 		\as_unschedule_all_actions( DisableSiteScheduler::get_hook() );
-		\wcs_get_subscription( $id )->add_order_note( "已停用網站，訂閱ID: {$id}，上層訂單號碼: 1，{$label}: {$site_id}" );
+		\wcs_get_subscription( $id )->add_order_note( $note );
 		$this->open[ $site_id ] = false;
 
 		$from = 'cancelled';
@@ -605,6 +608,208 @@ class SiteStopStartTest extends TestCase {
 		$this->set_status( $id, 'cancelled' );
 		$this->set_status( $id, 'active' );
 		$this->assertSame( [], $this->requests );
+	}
+
+	/** @dataProvider hosts */
+	public function test_更新前停用失敗的備註_不當成停用過( string $storage, string $site_id ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ $site_id ] );
+		$this->set_status( $id, 'cancelled' );
+		\as_unschedule_all_actions( DisableSiteScheduler::get_hook() );
+		foreach ( [ '網站ID', 'websiteId' ] as $label ) {
+			\wcs_get_subscription( $id )->add_order_note( "停用網站失敗，訂閱ID: {$id}，上層訂單號碼: 1，{$label}: {$site_id}" );
+			\wcs_get_subscription( $id )->add_order_note( "停用網站失敗，訂閱ID: {$id}，上層訂單號碼: 1，{$label}: {$site_id}，請檢查 PowerCloud API" );
+		}
+		$this->open[ $site_id ] = false;
+		$this->set_status( $id, 'active' );
+		$this->run_all( $id );
+		$this->assertSame( [], $this->requests );
+		$this->assertStringContainsString( '未自動重新啟用網站', $this->notes( $id ) );
+	}
+
+	// ========== 確認網站開著，才算不是本站停的 ==========
+
+	/** @dataProvider storages */
+	public function test_停用還在處理時又恢復又取消_之後恢復仍會打開( string $storage ): void {
+		foreach ( [ '還沒停完就恢復' => false, '停完才恢復' => true ] as $name => $is_finished ) {
+			$this->storage  = $storage;
+			$this->requests = [];
+			$this->jobs     = [];
+			$this->open     = [];
+			$id             = $this->create_subscription( [ self::CLOUD ] );
+			$this->end_and_disable( $id );
+			$this->set_status( $id, 'active' );
+			$this->end_and_disable( $id );
+			$this->assertCount( 1, $this->sent( 'stop' ), "{$name}：主機端還在停，不再送一次" );
+			if ( $is_finished ) {
+				$this->run_all( $id );
+				$this->assertFalse( $this->open[ self::CLOUD ] );
+			}
+			$this->set_status( $id, 'active' );
+			$this->run_all( $id );
+			$this->assertTrue( $this->open[ self::CLOUD ], $name );
+			\wcs_get_subscription( $id )->delete( true );
+		}
+	}
+
+	/** @return array<string, array<int, mixed>> */
+	public function outages(): array {
+		return $this->with_storages(
+			[
+				'舊架構，稍後恢復'  => [ self::WPCD, false ],
+				'舊架構，一直查不到' => [ self::WPCD, true ],
+				'新架構，稍後恢復'  => [ self::CLOUD, false ],
+				'新架構，一直查不到' => [ self::CLOUD, true ],
+			]
+		);
+	}
+
+	/** @dataProvider outages */
+	public function test_上次沒打開又結束時查不到狀態_之後恢復仍會打開( string $storage, string $site_id, bool $is_long ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ $site_id ] );
+		$this->end_and_disable( $id );
+		$this->run_all( $id );
+		$this->start_replies = [ [ 409, '{"message":"x"}' ] ];
+		$this->set_status( $id, 'active' );
+		$this->assertFalse( $this->open[ $site_id ] );
+
+		$this->is_down = true;
+		$this->end_and_disable( $id );
+		$this->assertCount( 1, $this->sent( 'stop' ), '查不到狀態時先不送' );
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+		if ( $is_long ) {
+			$this->run_all( $id );
+		}
+		$this->is_down = false;
+		$this->run_all( $id );
+		$this->set_status( $id, 'active' );
+		$this->run_all( $id );
+		$this->assertTrue( $this->open[ $site_id ] );
+	}
+
+	/** @dataProvider hosts */
+	public function test_寬限期內恢復時查不到狀態_稍後再確認( string $storage, string $site_id ): void {
+		foreach ( [ true, false ] as $is_open ) {
+			$this->storage = $storage;
+			$this->is_down = true;
+			$id            = $this->create_subscription( [ $site_id ] );
+			$this->set_status( $id, 'cancelled' );
+			$this->set_status( $id, 'active' );
+			$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+
+			$this->is_down          = false;
+			$this->open[ $site_id ] = $is_open;
+			$this->run_all( $id );
+			$this->assertSame( [], $this->requests );
+			$this->assertSame( ! $is_open, str_contains( $this->notes( $id ), '未自動重新啟用網站' ) );
+			\wcs_get_subscription( $id )->delete( true );
+		}
+	}
+
+	// ========== 手動啟用失敗 ==========
+
+	/** @param array<string, mixed> $params */
+	private function post( string $path, array $params ): \WP_REST_Response {
+		$request = new \WP_REST_Request( 'POST', "/power-partner/site-disable-retry/{$path}" );
+		$request->set_body_params( $params );
+		return \rest_do_request( $request );
+	}
+
+	/** @dataProvider storages */
+	public function test_停用還在處理時手動啟用被拒絕_留備註並恢復自動打開( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $id );
+		$this->set_status( $id, 'active' );
+		$before = $this->listed( self::CLOUD )['progress'];
+
+		$token = $this->post( 'cancel', [ 'site_id' => self::CLOUD ] )->get_data()['token'] ?? '';
+		$this->assertCount( 0, $this->pending( self::RETRY, $id ) );
+		$response = $this->post( 'restore', [ 'site_id' => self::CLOUD, 'token' => $token, 'reason' => '網站有進行中的操作', 'rejected' => true ] );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( $before, $this->listed( self::CLOUD )['progress'] );
+		$this->assertStringContainsString( '手動啟用網站失敗，websiteId: ' . self::CLOUD . '（網站有進行中的操作），已恢復自動重試', $this->notes( $id ) );
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+
+		$this->run_all( $id );
+		$this->assertTrue( $this->open[ self::CLOUD ] );
+	}
+
+	/** @dataProvider storages */
+	public function test_訂閱已結束時手動啟用失敗_之後恢復仍會打開( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $id );
+		$this->run_all( $id );
+		$token = $this->post( 'cancel', [ 'site_id' => self::CLOUD ] )->get_data()['token'] ?? '';
+		$this->post( 'restore', [ 'site_id' => self::CLOUD, 'token' => $token, 'reason' => 'x', 'rejected' => true ] );
+		$this->assertStringContainsString( '手動啟用網站失敗', $this->notes( $id ) );
+		$this->set_status( $id, 'active' );
+		$this->run_all( $id );
+		$this->assertTrue( $this->open[ self::CLOUD ] );
+	}
+
+	/** @dataProvider storages */
+	public function test_手動啟用不知道結果_或已有新的進度_不恢復自動停用( string $storage ): void {
+		$this->storage      = $storage;
+		$this->stop_replies = [ [ 409, '{"message":"x"}' ] ];
+		$id                 = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $id );
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+		$token = $this->post( 'cancel', [ 'site_id' => self::CLOUD ] )->get_data()['token'] ?? '';
+
+		// 沒有收到回應：網站可能已經打開，不可恢復停用的重試
+		$this->post( 'restore', [ 'site_id' => self::CLOUD, 'token' => $token, 'reason' => '', 'rejected' => false ] );
+		$this->assertStringContainsString( '手動啟用網站失敗', $this->notes( $id ) );
+		$this->assertStringNotContainsString( '已恢復自動重試', $this->notes( $id ) );
+		$this->assertCount( 0, $this->pending( self::RETRY, $id ) );
+
+		// 同一個 token 不能再用；沒有權限的人不能用
+		$this->post( 'restore', [ 'site_id' => self::CLOUD, 'token' => $token, 'reason' => 'x', 'rejected' => true ] );
+		$this->assertCount( 0, $this->pending( self::RETRY, $id ) );
+		\wp_set_current_user( $this->customer_id );
+		$this->assertSame( 403, $this->post( 'restore', [ 'site_id' => self::CLOUD ] )->get_status() );
+	}
+
+	// ========== 兩筆訂閱共用一個網站 ==========
+
+	/** @return array<string, array<int, mixed>> */
+	public function shared_sites(): array {
+		return $this->with_storages(
+			[
+				'舊架構，由先恢復的停' => [ self::WPCD, true ],
+				'舊架構，由後恢復的停' => [ self::WPCD, false ],
+				'新架構，由先恢復的停' => [ self::CLOUD, true ],
+				'新架構，由後恢復的停' => [ self::CLOUD, false ],
+			]
+		);
+	}
+
+	/** @dataProvider shared_sites */
+	public function test_網站打開後_另一筆訂閱恢復時不再自動打開( string $storage, string $site_id, bool $is_first ): void {
+		$this->storage = $storage;
+		$first         = $this->create_subscription( [ $site_id ] );
+		$second        = $this->create_subscription( [ $site_id ] );
+		$this->set_status( $first, 'cancelled' );
+		$this->set_status( $second, 'cancelled' );
+		$this->run_pending( DisableSiteScheduler::get_hook(), $is_first ? $first : $second );
+		$this->run_all( $first );
+		$this->run_all( $second );
+		$this->run_pending( DisableSiteScheduler::get_hook(), $is_first ? $second : $first );
+		$this->assertFalse( $this->open[ $site_id ] );
+
+		$this->set_status( $first, 'active' );
+		$this->run_all( $first );
+		$this->assertTrue( $this->open[ $site_id ] );
+
+		// 之後因點數不足，或有人在主機端停用
+		$this->open[ $site_id ] = false;
+		$this->requests         = [];
+		$this->set_status( $second, 'active' );
+		$this->run_all( $second );
+		$this->assertSame( [], $this->requests );
+		$this->assertStringContainsString( '未自動重新啟用網站', $this->notes( $second ) );
 	}
 
 	// ========== 3. 架構由網站編號判斷 ==========

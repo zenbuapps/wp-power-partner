@@ -18,6 +18,7 @@ const {
 	getWpcdOpenState,
 	isWpcdSiteId,
 	pickEndedSites,
+	startWithRestore,
 } = await import(
 	`data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`
 )
@@ -124,4 +125,35 @@ test('逐頁抓完；抓不完時拋錯，不當成只有這些', async () => {
 		fetchAllPages(async (page) => ({ rows: page === 1 ? [1] : [], total: 3 }))
 	)
 	assert.deepEqual(await fetchAllPages(async () => ({ rows: [], total: 0 })), [])
+})
+
+test('手動啟用：先取消自動處理再送出，失敗時才還原', async () => {
+	const run = async (start) => {
+		const calls = []
+		const result = await startWithRestore({
+			cancel: async () => calls.push('cancel') && 'token-1',
+			start: async () => {
+				calls.push('start')
+				return start()
+			},
+			restore: async (...args) => calls.push(args),
+		}).catch((error) => error)
+		return { calls, result }
+	}
+	const fail = (response) => async () => {
+		throw Object.assign(new Error('Network Error'), { response })
+	}
+
+	assert.deepEqual(await run(async () => 'ok'), {
+		calls: ['cancel', 'start'],
+		result: 'ok',
+	})
+
+	const rejected = await run(fail({ status: 409 }))
+	assert.deepEqual(rejected.calls.at(-1), ['token-1', true, rejected.result])
+	assert.equal(rejected.result.response.status, 409)
+
+	// 5xx 或沒有回應：可能已經開始啟用
+	assert.equal((await run(fail({ status: 502 }))).calls.at(-1)[1], false)
+	assert.equal((await run(fail(undefined))).calls.at(-1)[1], false)
 })
