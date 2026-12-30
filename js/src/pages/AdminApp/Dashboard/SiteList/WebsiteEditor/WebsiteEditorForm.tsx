@@ -7,6 +7,8 @@ import WebsitePackageSelector from '../components/WebsitePackageSelector'
 import type { IWebsite } from '../types'
 import useUpdateWebsite from './useUpdateWebsite'
 
+import { CopyAdminPassword } from '@/components/CopyAdminPassword'
+
 const { Text } = Typography
 
 const statusColorMap: Record<string, string> = {
@@ -133,9 +135,7 @@ const WebsiteEditorForm = ({ websiteData }: WebsiteEditorFormProps) => {
 					<span className="block text-sm text-gray-500">
 						WordPress 密碼
 					</span>
-					<Text copyable={{ text: websiteData.adminPassword ?? '' }}>
-						•••••••••
-					</Text>
+					<CopyAdminPassword websiteId={websiteData.id} mask="•••••••••" />
 				</div>
 				<div className="space-y-1">
 					<span className="block text-sm text-gray-500">網站狀態</span>

@@ -50,6 +50,9 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 	/** @var array<string, mixed>|\WP_Error|null PATCH 的假回應；null 為成功 */
 	private $patch_response = null;
 
+	/** @var array<string, mixed>|\WP_Error|null POST admin-password 的假回應；null 為成功 */
+	private $password_response = null;
+
 	/** @var array<string, mixed>|\WP_Error|null GET /websites 的假回應；null 為依 $websites 分頁 */
 	private $list_response = null;
 
@@ -83,6 +86,9 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 				'url'  => (string) $url,
 				'args' => (array) $args,
 			];
+			if ( str_ends_with( (string) $url, '/admin-password' ) ) {
+				return $this->password_response ?? $this->http_response( 201, '{"username":"admin","password":"revealed-password"}' );
+			}
 			return 'PATCH' === ( $args['method'] ?? '' ) ? $this->fake_patch() : $this->fake_list( (string) $url );
 		};
 		\add_filter( 'pre_http_request', $this->http_filter, 10, 3 );
@@ -323,14 +329,13 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 		$this->assertSame( 1, $response->get_data()['total'] );
 	}
 
-	public function test_回應只含公開欄位且保留客戶自己站台的管理員密碼(): void {
+	public function test_回應只含公開欄位且不含任何密碼(): void {
 		\wp_set_current_user( $this->customer_id );
 
 		$response = $this->get_sites();
 		$json     = (string) \wp_json_encode( $response->get_data() );
 
-		$this->assertStringContainsString( 'admin-password-' . self::SITE_OWN, $json );
-		$this->assertStringNotContainsString( 'admin-password-' . self::SITE_OTHER, $json );
+		$this->assertStringNotContainsString( 'admin-password-', $json );
 		$this->assertStringNotContainsString( 'database-password-secret', $json );
 		$this->assertStringNotContainsString( 'database-root-secret', $json );
 		$this->assertStringNotContainsString( 'ssh-password-secret', $json );
@@ -429,6 +434,73 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 
 		$this->assertSame( 502, $response->get_status() );
 		$this->assertSame( 'pp_upstream_unavailable', $response->get_data()['code'] );
+	}
+
+	// ========== admin-password ==========
+
+	public function test_客戶按複製時才向主機取自己站台的管理員密碼(): void {
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OWN, 'admin-password' );
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( [ 'password' => 'revealed-password' ], $response->get_data() );
+		$request = end( $this->http_requests );
+		$this->assertStringEndsWith( '/wordpress/' . self::SITE_OWN . '/admin-password', $request['url'] );
+		$this->assertSame( self::API_KEY, $request['args']['headers']['X-API-Key'] );
+		$this->assertStringContainsString( "#{$this->customer_id}", (string) json_decode( (string) $request['args']['body'], true )['note'] );
+	}
+
+	public function test_客戶不可取別人站台的管理員密碼(): void {
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OTHER, 'admin-password' );
+
+		$this->assertSame( 403, $response->get_status() );
+		$this->assertSame( 'not_owner', $response->get_data()['code'] );
+		foreach ( $this->http_requests as $request ) {
+			$this->assertStringNotContainsString( 'admin-password', $request['url'] );
+		}
+	}
+
+	public function test_訪客取管理員密碼回401(): void {
+		$this->assertSame( 401, $this->post_action( self::SITE_OWN, 'admin-password' )->get_status() );
+		$this->assertSame( [], $this->http_requests );
+	}
+
+	/**
+	 * @dataProvider provide_password_errors
+	 *
+	 * @param int    $upstream 主機回的狀態碼
+	 * @param int    $status   預期回給瀏覽器的狀態碼
+	 * @param string $code     預期的錯誤代碼
+	 */
+	public function test_主機不給密碼時依原因回錯誤且不轉送上游內容( int $upstream, int $status, string $code ): void {
+		$this->password_response = $this->http_response( $upstream, '{"message":"upstream-detail"}' );
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OWN, 'admin-password' );
+
+		$this->assertSame( $status, $response->get_status() );
+		$this->assertSame( $code, $response->get_data()['code'] );
+		$this->assertStringNotContainsString( 'upstream-detail', (string) \wp_json_encode( $response->get_data() ) );
+	}
+
+	/** @return array<string, array{int, int, string}> */
+	public function provide_password_errors(): array {
+		return [
+			'沒有保存密碼'     => [ 404, 404, 'pp_password_not_saved' ],
+			'API key 無效' => [ 401, 502, 'pp_powercloud_denied' ],
+			'權限不足'       => [ 403, 502, 'pp_powercloud_denied' ],
+			'主機錯誤'       => [ 503, 502, 'pp_upstream_error' ],
+		];
+	}
+
+	public function test_連不到主機時回502(): void {
+		$this->password_response = new \WP_Error( 'http_request_failed', 'timeout' );
+		\wp_set_current_user( $this->customer_id );
+
+		$this->assertSame( 502, $this->post_action( self::SITE_OWN, 'admin-password' )->get_status() );
 	}
 
 	// ========== start / stop / domain ==========
