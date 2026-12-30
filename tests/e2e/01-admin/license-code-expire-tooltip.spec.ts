@@ -2,6 +2,7 @@
  * 授權碼「期限」提示 — 下次付款日
  *
  * 雲端與下次付款日 API 都以 page.route 攔截，不會連到外部。
+ * /wp-json/ 與純文字永久連結（?rest_route=）兩種網址格式都能執行。
  */
 import { test, expect, type Page, type Route } from '@playwright/test'
 import { API, URLS } from '../fixtures/test-data.js'
@@ -34,6 +35,10 @@ const licenseCodes = Array.from({ length: TOTAL }, (_, i) => ({
 	limit_unit: '',
 }))
 
+/** REST 路徑；純文字永久連結時路徑在 rest_route 參數裡 */
+const restPath = (url: URL): string =>
+	url.searchParams.get('rest_route') ?? url.pathname
+
 const requestedIds = (route: Route): number[] =>
 	[...new URL(route.request().url()).searchParams.entries()]
 		.filter(([key]) => key.startsWith('ids'))
@@ -56,10 +61,10 @@ const openLicenseCodes = async (
 	)
 	await page.route('**/power-partner/cloud/**', (route) => {
 		const url = new URL(route.request().url())
-		if (url.pathname.endsWith('/license-codes/products')) {
+		if (restPath(url).endsWith('/license-codes/products')) {
 			return route.fulfill({ json: [] })
 		}
-		if (!url.pathname.endsWith('/cloud/license-codes')) {
+		if (!restPath(url).endsWith('/cloud/license-codes')) {
 			return route.fulfill({
 				json: { data: { list: [], pagination: { total: 0 } } },
 			})
