@@ -331,6 +331,58 @@ abstract class FetchPowerCloud
 	}
 
 	/**
+	 * 取站台的 WordPress 管理員密碼（POST /wordpress/:id/admin-password）
+	 *
+	 * 主機先寫存取紀錄才回密碼。密碼不寫進 log。
+	 * 呼叫前必須先確認站台屬於該客戶（Domains\PowerCloud\Services\CustomerSites）。
+	 *
+	 * @param string $user_id    當前用戶 ID
+	 * @param string $website_id 網站 ID
+	 * @param string $note       寫進主機存取紀錄的說明
+	 * @return array{password: string|null, status: int} password 取不到時為 null；status 為主機的 HTTP 狀態碼，0 代表沒有收到回應
+	 */
+	public static function reveal_admin_password(string $user_id, string $website_id, string $note): array
+	{
+		$response = \wp_remote_post(
+			Bootstrap::instance()->powercloud_api . '/wordpress/' . rawurlencode($website_id) . '/admin-password',
+			[
+				'headers' => [
+					'Content-Type' => 'application/json',
+					'X-API-Key'    => (string) self::get_powercloud_api_key($user_id),
+				],
+				'body'    => (string) \wp_json_encode([ 'note' => $note ]),
+				'timeout' => 30,
+			]
+		);
+
+		$context = [
+			'user_id'   => $user_id,
+			'websiteId' => $website_id,
+		];
+
+		if (\is_wp_error($response)) {
+			Plugin::logger("reveal_admin_password error: {$response->get_error_message()}", 'error', $context);
+			return [
+				'password' => null,
+				'status'   => 0,
+			];
+		}
+
+		$status   = (int) \wp_remote_retrieve_response_code($response);
+		$decoded  = json_decode((string) \wp_remote_retrieve_body($response), true);
+		$password = is_array($decoded) ? ($decoded['password'] ?? null) : null;
+		if ($status < 200 || $status >= 300 || ! is_string($password) || '' === $password) {
+			Plugin::logger('reveal_admin_password http error', 'error', [ ...$context, 'response_code' => $status ]);
+			$password = null;
+		}
+
+		return [
+			'password' => $password,
+			'status'   => $status,
+		];
+	}
+
+	/**
 	 * 取得本 API Key 所屬帳號下的網站全量清單（依回應 total 分頁拉完）
 	 *
 	 * 回傳值語義（呼叫端務必區分）：

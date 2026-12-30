@@ -38,6 +38,7 @@ import { allowDeleteSiteAtom } from '../../Atom/settings.atom'
 import { setTabAtom, TabKeyEnum } from '../../Atom/tab.atom'
 
 import { powerCloudAxios, usePowerCloudAxiosWithApiKey } from '@/api'
+import { CopyAdminPassword } from '@/components/CopyAdminPassword'
 import {
 	SiteListTable,
 	useCustomers,
@@ -377,7 +378,7 @@ const PowercloudContent = () => {
 			key: 'adminPassword',
 			width: 180,
 			render: (_, record) => (
-				<Text copyable={{ text: record.adminPassword }}>•••••••••••</Text>
+				<CopyAdminPassword websiteId={record.id} mask="•••••••••••" />
 			),
 		},
 		{

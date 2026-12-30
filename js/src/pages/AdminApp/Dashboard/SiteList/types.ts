@@ -18,7 +18,8 @@ export interface IWebsite {
 	status: string
 	adminUsername: string
 	adminEmail: string
-	adminPassword: string
+	/** 主機不再回傳明文密碼；用 CopyAdminPassword 按下才取 */
+	adminPassword?: string
 	databaseName: string
 	databaseUsername: string
 	databasePassword: string | null

@@ -46,6 +46,7 @@ final class CustomerSiteApi {
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/start', 'POST', [ $this, 'post_start_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/stop', 'POST', [ $this, 'post_stop_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/domain', 'POST', [ $this, 'post_domain_callback' ] ],
+			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/admin-password', 'POST', [ $this, 'post_admin_password_callback' ] ],
 		];
 
 		foreach ( $routes as [ $path, $method, $callback ] ) {
@@ -119,6 +120,40 @@ final class CustomerSiteApi {
 		\ignore_user_abort( true );
 
 		return $this->patch_owned_site( $request, 'domain', [ 'domain' => $domain ] );
+	}
+
+	/**
+	 * 取得自己站台的 WordPress 管理員密碼（按「複製」時才呼叫，主機會留存取紀錄）
+	 *
+	 * @param \WP_REST_Request $request 請求
+	 * @return \WP_REST_Response
+	 */
+	public function post_admin_password_callback( \WP_REST_Request $request ): \WP_REST_Response {
+		$owned = $this->owned_sites();
+		if ( $owned instanceof \WP_REST_Response ) {
+			return $owned;
+		}
+
+		$site_id = (string) $request->get_param( 'id' );
+		if ( ! isset( $owned[ $site_id ] ) ) {
+			return self::error( 'not_owner', '你沒有權限操作這個網站', 403 );
+		}
+
+		$user_id  = \get_current_user_id();
+		$result   = FetchPowerCloud::reveal_admin_password( (string) $user_id, $site_id, "Power Partner 前台客戶 #{$user_id}" );
+		$password = $result['password'];
+		if ( null === $password ) {
+			// 401 / 403 是經銷商的連線或權限問題，客戶重試沒有用
+			return match ( $result['status'] ) {
+				404        => self::error( 'pp_password_not_saved', '這個網站沒有保存管理員密碼', 404 ),
+				401, 403   => self::error( 'pp_powercloud_denied', '目前無法取得密碼，請聯絡網站服務商', 502 ),
+				default    => self::error( 'pp_upstream_error', '無法取得管理員密碼，請稍後再試', 502 ),
+			};
+		}
+
+		$response = new \WP_REST_Response( [ 'password' => $password ], 200 );
+		$response->header( 'Cache-Control', 'no-store' );
+		return $response;
 	}
 
 	/**

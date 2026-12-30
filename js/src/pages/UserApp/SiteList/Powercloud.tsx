@@ -30,6 +30,7 @@ import { useSetAtom } from 'jotai'
 import { useEffect, useRef, useState } from 'react'
 
 import { axios } from '@/api'
+import { CopyPassword } from '@/components/CopyAdminPassword'
 import { globalLoadingAtom } from '@/pages/UserApp/atom'
 import { getErrorMessage, kebab } from '@/utils'
 
@@ -73,7 +74,6 @@ interface IWebsite {
 	wildcardDomain?: string
 	status: string
 	adminEmail: string
-	adminPassword: string
 	ipAddress: string
 	memo?: string
 	createdAt: string
@@ -290,7 +290,16 @@ const Powercloud = () => {
 			key: 'adminPassword',
 			width: 250,
 			render: (_, record) => (
-				<Text copyable={{ text: record.adminPassword }}>••••••••</Text>
+				<CopyPassword
+					getError={(e) => getErrorMessage(e, '無法取得密碼，請稍後再試')}
+					fetchPassword={() =>
+						axios
+							.post<{
+								password: string
+							}>(`${SITES_PATH}/${record.id}/admin-password`)
+							.then((res) => res.data.password)
+					}
+				/>
 			),
 		},
 		{

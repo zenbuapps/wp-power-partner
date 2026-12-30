@@ -27,7 +27,7 @@ abstract class CustomerSites {
 	 * 客戶看得到的欄位（UserApp 實際用到的）
 	 *
 	 * 用允許清單而不是遮罩清單：/websites 另外帶資料庫、SSH 等憑證，對端新增欄位時預設也不外流。
-	 * adminPassword 是客戶自己站台的登入密碼，開站信也會寄給客戶，UserApp 提供複製。
+	 * 管理員密碼不在清單裡：客戶按「複製」時才走 POST powercloud/sites/{id}/admin-password 取（主機會留存取紀錄）。
 	 */
 	const PUBLIC_FIELDS = [
 		'id',
@@ -39,7 +39,6 @@ abstract class CustomerSites {
 		'status',
 		'ipAddress',
 		'adminEmail',
-		'adminPassword',
 		'memo',
 		'createdAt',
 	];
