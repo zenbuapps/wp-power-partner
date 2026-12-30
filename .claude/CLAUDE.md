@@ -203,7 +203,6 @@ PowerCloud API key 儲存方式:
 | POST | `/powercloud/sites/{id}/start`、`/stop` | 已登入 | 啟動 / 停止自己的站台，不是自己的回 403 `not_owner` |
 | POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 46） |
 | POST | `/powercloud/sites/{id}/domain-check` | 已登入 | `{domain}` 換網域前檢查自己站台的新網域指到哪裡，回 `{records: {a}, expectedIp, available}`。每人 10 分鐘 10 次，超過回 429；查不到結果回 502（常見陷阱 48） |
-| POST | `/powercloud/sites/{id}/domain` | 已登入 | `{domain}` 變更自己站台的網域，格式不合法回 400 `invalid_domain`。成功回 `{success, request_id}`，只代表已排進佇列，結果看站台列表的 `domainChange`（常見陷阱 46） |
 | POST | `/powercloud/sites/{id}/domain-failure/dismiss` | 已登入 | 關閉自己站台的「網域變更失敗」提示 |
 | GET | `/customers-by-search` | `manage_options` | 搜尋用戶 |
 | GET | `/customers` | 已登入（`is_user_logged_in`） | 以 ID 陣列查詢用戶。3.5.5 起不再 public；非管理員只能查自己，範圍不含自己時回空陣列（見常見陷阱 32） |
