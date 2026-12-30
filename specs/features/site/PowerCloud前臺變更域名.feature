@@ -79,32 +79,45 @@ Feature: PowerCloud前臺變更域名
 
   Rule: 後置（狀態）- 送出合法新網域時呼叫 PowerCloud API PATCH /wordpress/{websiteId}/domain
 
-    Example: 變更域名成功後列表更新並顯示成功明細
+    Example: 送出後只代表主機端已收下，不顯示成功
       Given 網站 websiteId 為 "ws-abc"，狀態為 "running"，當前域名為 "old.wpsite.pro"
       And 客戶輸入合法新網域 "new.example.com"
       When 客戶送出變更域名
       Then 系統呼叫 PowerCloud API PATCH /wordpress/ws-abc/domain，body 為 { domain: "new.example.com" }
       And API 由本站 PHP 以 X-API-Key header 認證，瀏覽器不帶 key
-      And 重新整理列表（refetch）顯示新網域
-      And 顯示成功通知"old.wpsite.pro 已成功變更為 new.example.com"
+      And 該站那一列顯示"網域變更中"
+      And 「變更域名」按鈕為 disabled 狀態
 
-    Example: 變更域名送出後顯示進行中通知
-      Given 網站 websiteId 為 "ws-abc"，狀態為 "running"，當前域名為 "old.wpsite.pro"
-      And 客戶輸入合法新網域 "new.example.com"
-      When 客戶送出變更域名
-      Then 顯示進行中通知"正在將 old.wpsite.pro 變更為 new.example.com，網域變更有可能需要等待 2~3 分鐘左右的時間，請先不要關閉視窗"
+  Rule: 後置（狀態）- 結果以主機端回報為準，顯示在該站那一列
 
-    Example: PowerCloud API 回傳錯誤時顯示失敗明細
-      Given 網站 websiteId 為 "ws-abc"，狀態為 "running"，當前域名為 "old.wpsite.pro"
-      And 客戶輸入合法新網域 "new.example.com"
-      And PowerCloud API 回傳錯誤
-      When 客戶送出變更域名
-      Then 顯示失敗通知"old.wpsite.pro 變更為 new.example.com 失敗"
-      And 列表維持原網域不變
+    Example: 離開頁面再回來仍看得到變更中
+      Given 網站 "ws-abc" 的網域變更仍在進行
+      When 客戶重新開啟網站列表
+      Then 該站那一列顯示"網域變更中"
 
-    Example: 沒有收到 PowerCloud 回應時不說失敗
-      Given 網站 websiteId 為 "ws-abc"，狀態為 "running"，當前域名為 "old.wpsite.pro"
-      And 客戶輸入合法新網域 "new.example.com"
-      And 請求逾時，或本站回應 pp_upstream_unavailable
+    Example: 主機端完成後才顯示成功
+      Given 客戶已送出將 "ws-abc" 變更為 "new.example.com"
+      When 主機端回報該站網域已是 "new.example.com"
+      Then 該站那一列顯示"網域變更成功"
+
+    Example: 主機端回報失敗時顯示原因，直到看過或重新送出
+      Given 主機端回報 "ws-abc" 的網域變更失敗
+      When 客戶檢視或重新開啟網站列表
+      Then 該站那一列顯示"網域變更失敗"與原因
+      And 原因不含主機端原文
+      And 客戶按"我知道了"後不再顯示
+
+    Example: 上一次的失敗不當成這一次的結果
+      Given "ws-abc" 有上一次的失敗紀錄
+      When 客戶重新送出，但沒有收到主機端回應
+      Then 該站那一列顯示"目前查不到結果"
+
+    Example: 查詢失敗或逾時不說成功也不說失敗
+      Given "ws-abc" 的網域變更仍在進行
+      When 查詢站台列表失敗，或本站回應 pp_upstream_unavailable
+      Then 該站那一列顯示"目前查不到結果"
+
+    Example: 主機端沒有提供狀態
+      Given 主機端的回應沒有網域變更狀態
       When 客戶送出變更域名
-      Then 顯示警告通知"new.example.com 的變更可能仍在處理中，請數分鐘後重新整理列表確認"
+      Then 該站那一列顯示"已送出，請稍後確認"

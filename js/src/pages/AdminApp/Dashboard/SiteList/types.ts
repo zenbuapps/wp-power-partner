@@ -47,6 +47,17 @@ export interface IWebsite {
 	userId?: string
 	createdAt: string
 	updatedAt: string
+
+	/** 主機端進行中的操作；舊版主機端沒有這個欄位 */
+	pendingAction?: string | null
+	pendingRequestId?: string | null
+	lastDomainSwitchFailure?: {
+		from?: string | null
+		to?: string | null
+		message?: string
+		rolledBack?: boolean
+		at?: string
+	} | null
 }
 
 export interface IWebsiteResponse {

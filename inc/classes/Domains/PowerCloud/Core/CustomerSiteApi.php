@@ -46,6 +46,7 @@ final class CustomerSiteApi {
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/start', 'POST', [ $this, 'post_start_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/stop', 'POST', [ $this, 'post_stop_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/domain', 'POST', [ $this, 'post_domain_callback' ] ],
+			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/domain-failure/dismiss', 'POST', [ $this, 'post_dismiss_domain_failure_callback' ] ],
 		];
 
 		foreach ( $routes as [ $path, $method, $callback ] ) {
@@ -106,6 +107,8 @@ final class CustomerSiteApi {
 	/**
 	 * 變更站台網域
 	 *
+	 * 成功只代表主機端已收下並排進佇列，結果要看 GET 站台列表的 domainChange（issue #59）。
+	 *
 	 * @param \WP_REST_Request $request 請求
 	 * @return \WP_REST_Response
 	 */
@@ -122,10 +125,20 @@ final class CustomerSiteApi {
 	}
 
 	/**
+	 * 客戶看過失敗原因後，關閉「網域變更失敗」提示
+	 *
+	 * @param \WP_REST_Request $request 請求
+	 * @return \WP_REST_Response
+	 */
+	public function post_dismiss_domain_failure_callback( \WP_REST_Request $request ): \WP_REST_Response {
+		return $this->patch_owned_site( $request, 'domain-failure/dismiss' );
+	}
+
+	/**
 	 * 確認站台屬於當前使用者後，對 PowerCloud 發出 PATCH
 	 *
 	 * @param \WP_REST_Request     $request 請求
-	 * @param string               $action  start / stop / domain
+	 * @param string               $action  start / stop / domain / domain-failure/dismiss
 	 * @param array<string, mixed> $body    請求內容
 	 * @return \WP_REST_Response
 	 */
@@ -142,11 +155,17 @@ final class CustomerSiteApi {
 
 		$result = FetchPowerCloud::patch_website( (string) \get_current_user_id(), $site_id, $action, $body );
 		if ( $result['ok'] ) {
-			return new \WP_REST_Response( [ 'success' => true ], 200 );
+			$data = [ 'success' => true ];
+			if ( 'domain' === $action ) {
+				$data['request_id'] = $result['request_id'] ?? '';
+			}
+			return new \WP_REST_Response( $data, 200 );
 		}
 
 		// status 0：沒有收到上游回應（含逾時），操作可能仍在進行，前端不能直接說失敗
-		if ( 0 === $result['status'] ) {
+		// 閘道錯誤（5xx 且沒有主機端的訊息）也一樣，只有換網域會等這麼久
+		$is_gateway_error = 'domain' === $action && $result['status'] >= 500 && '' === $result['message'];
+		if ( 0 === $result['status'] || $is_gateway_error ) {
 			return self::error( 'pp_upstream_unavailable', '暫時無法確認操作結果，請稍後重新整理列表確認', 502 );
 		}
 

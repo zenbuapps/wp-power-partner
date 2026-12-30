@@ -587,4 +587,118 @@ class PowerCloudCustomerSiteApiTest extends TestCase {
 		$this->assertStringNotContainsString( 'password-in-upstream-response', implode( "\n", $logs ) );
 		$this->assertStringNotContainsString( self::API_KEY, implode( "\n", $logs ) );
 	}
+
+	// ========== 換網域狀態（issue #59） ==========
+
+	/**
+	 * @param array<string, mixed> $fields 主機端欄位
+	 * @return array<string, mixed> 自己站台的 domainChange
+	 */
+	private function domain_change( array $fields ): array {
+		$this->websites = [
+			[ ...$this->website( self::SITE_OWN, 'customer@test.com' ), ...$fields ],
+			[ ...$this->website( self::SITE_OTHER, 'other@test.com' ), 'pendingAction' => 'SWITCH_DOMAIN' ],
+		];
+		\wp_set_current_user( $this->customer_id );
+		$sites = (array) $this->get_sites()->get_data()['data'];
+		$this->assertCount( 1, $sites );
+		return (array) $sites[0]['domainChange'];
+	}
+
+	public function test_換網域只排進佇列時回傳請求編號(): void {
+		$this->patch_response = $this->http_response( 200, (string) \wp_json_encode( [ 'success' => true, 'requestId' => 'req-1', 'adminPassword' => 'x' ] ) );
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OWN, 'domain', [ 'domain' => 'new.example.com' ] );
+
+		$this->assertSame( [ 'success' => true, 'request_id' => 'req-1' ], $response->get_data() );
+	}
+
+	public function test_列表帶出換網域進行中(): void {
+		$this->assertSame(
+			[ 'supported' => true, 'pending' => true, 'requestId' => 'req-1', 'failure' => null ],
+			$this->domain_change( [ 'pendingAction' => 'SWITCH_DOMAIN', 'pendingRequestId' => 'req-1', 'lastDomainSwitchFailure' => null ] )
+		);
+	}
+
+	public function test_其他操作進行中不算換網域(): void {
+		$change = $this->domain_change( [ 'pendingAction' => 'BACKUP', 'pendingRequestId' => 'req-1' ] );
+
+		$this->assertFalse( $change['pending'] );
+		$this->assertNull( $change['requestId'] );
+	}
+
+	public function test_主機端沒有狀態欄位時標示查不到(): void {
+		$this->assertFalse( $this->domain_change( [] )['supported'] );
+	}
+
+	/**
+	 * @dataProvider failure_messages
+	 *
+	 * @param string $message  主機端訊息
+	 * @param string $expected 客戶看到的原因
+	 */
+	public function test_失敗原因不含主機端內部資訊( string $message, string $expected ): void {
+		$change = $this->domain_change(
+			[
+				'pendingAction'           => null,
+				'lastDomainSwitchFailure' => [
+					'from'       => 'old.example.com',
+					'to'         => 'new.example.com',
+					'message'    => $message,
+					'rolledBack' => true,
+					'stage'      => 'secret-stage',
+					'issueUrl'   => 'https://internal.example.com/1',
+					'at'         => '2026-01-01T00:00:00Z',
+				],
+			]
+		);
+
+		$this->assertSame(
+			[
+				'from'       => 'old.example.com',
+				'to'         => 'new.example.com',
+				'reason'     => $expected,
+				'rolledBack' => true,
+				'at'         => '2026-01-01T00:00:00Z',
+			],
+			$change['failure']
+		);
+	}
+
+	/**
+	 * @return array<string, array{0: string, 1: string}>
+	 */
+	public static function failure_messages(): array {
+		return [
+			'DNS'  => [ '網域 new.example.com 的 DNS 沒有指向網站 IP 203.0.113.1（目前是 198.51.100.7）', '網域的 DNS 沒有指向網站 IP，請先設定 A 紀錄再重新變更' ],
+			'已被使用' => [ '網域 new.example.com 已被 other-customer 使用', '這個網域已被其他網站使用' ],
+			'未知'   => [ 'unexpected: other@test.com 198.51.100.7', '主機沒有完成網域變更，請稍後再試或聯絡網站服務商' ],
+		];
+	}
+
+	public function test_客戶可以關閉自己站台的失敗提示(): void {
+		\wp_set_current_user( $this->customer_id );
+
+		$this->assertSame( 200, $this->post_action( self::SITE_OWN, 'domain-failure/dismiss' )->get_status() );
+		$this->assertStringEndsWith( '/wordpress/' . self::SITE_OWN . '/domain-failure/dismiss', $this->patch_requests()[0]['url'] );
+	}
+
+	public function test_不可關閉別人站台的失敗提示(): void {
+		$this->assertSame( 401, $this->post_action( self::SITE_OWN, 'domain-failure/dismiss' )->get_status() );
+		\wp_set_current_user( $this->customer_id );
+
+		$this->assertSame( 403, $this->post_action( self::SITE_OTHER, 'domain-failure/dismiss' )->get_status() );
+		$this->assertSame( [], $this->patch_requests() );
+	}
+
+	public function test_換網域遇到閘道錯誤時不說失敗(): void {
+		$this->patch_response = $this->http_response( 504, '<html>gateway</html>' );
+		\wp_set_current_user( $this->customer_id );
+
+		$response = $this->post_action( self::SITE_OWN, 'domain', [ 'domain' => 'new.example.com' ] );
+
+		$this->assertSame( 502, $response->get_status() );
+		$this->assertSame( 'pp_upstream_unavailable', $response->get_data()['code'] );
+	}
 }

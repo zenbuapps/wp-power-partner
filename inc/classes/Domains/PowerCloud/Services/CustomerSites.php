@@ -83,13 +83,69 @@ abstract class CustomerSites {
 	}
 
 	/**
-	 * 只留下客戶看得到的欄位
+	 * 只留下客戶看得到的欄位，另加整理過的換網域狀態（domainChange）
 	 *
 	 * @param array<string, mixed> $site 站台原始資料
 	 * @return array<string, mixed>
 	 */
 	public static function to_public( array $site ): array {
-		return array_intersect_key( $site, array_flip( self::PUBLIC_FIELDS ) );
+		return [
+			...array_intersect_key( $site, array_flip( self::PUBLIC_FIELDS ) ),
+			'domainChange' => self::domain_change( $site ),
+		];
+	}
+
+	/**
+	 * 換網域的目前狀態（issue #59）
+	 *
+	 * 主機端的原文可能帶其他網站的名稱、IP 與內部連結，不可原樣給客戶，原因一律經 public_failure_reason()。
+	 *
+	 * @param array<string, mixed> $site 站台原始資料
+	 * @return array{supported: bool, pending: bool, requestId: string|null, failure: array{from: string|null, to: string|null, reason: string, rolledBack: bool, at: string}|null}
+	 */
+	private static function domain_change( array $site ): array {
+		$pending = 'SWITCH_DOMAIN' === ( $site['pendingAction'] ?? null );
+		$failure = Arr::assoc( $site['lastDomainSwitchFailure'] ?? null );
+		$or_null = static fn( mixed $value ): ?string => '' === self::scalar_string( $value ) ? null : self::scalar_string( $value );
+
+		return [
+			// 舊版主機端沒有這個欄位：查不到結果，前端顯示「已送出，請稍後確認」
+			'supported' => array_key_exists( 'pendingAction', $site ),
+			'pending'   => $pending,
+			'requestId' => $pending ? $or_null( $site['pendingRequestId'] ?? null ) : null,
+			'failure'   => [] === $failure ? null : [
+				'from'       => $or_null( $failure['from'] ?? null ),
+				'to'         => $or_null( $failure['to'] ?? null ),
+				'reason'     => self::public_failure_reason( self::scalar_string( $failure['message'] ?? null ) ),
+				'rolledBack' => true === ( $failure['rolledBack'] ?? null ),
+				'at'         => self::scalar_string( $failure['at'] ?? null ),
+			],
+		];
+	}
+
+	/**
+	 * 把主機端的失敗訊息換成客戶看得懂、不含內部資訊的原因
+	 *
+	 * @param string $message 主機端的訊息
+	 * @return string
+	 */
+	private static function public_failure_reason( string $message ): string {
+		// 依序比對，第一個符合的為準
+		$reasons = [
+			'DNS 沒有指向' => '網域的 DNS 沒有指向網站 IP，請先設定 A 紀錄再重新變更',
+			'DNS 失敗'   => '暫時查不到網域的 DNS，請稍後再試',
+			'已被'       => '這個網域已被其他網站使用',
+			'額度已用完'    => '這個網域的 SSL 憑證申請次數已達上限，請一週後再試',
+			'驗收'       => '新網域無法正常開啟網站，請確認 DNS 設定後再試',
+			'憑證'       => 'SSL 憑證申請失敗，請確認網域的 DNS 已指向網站 IP 後再試',
+			'逾時'       => '等候太久沒有結果',
+		];
+		foreach ( $reasons as $keyword => $reason ) {
+			if ( str_contains( $message, $keyword ) ) {
+				return $reason;
+			}
+		}
+		return '主機沒有完成網域變更，請稍後再試或聯絡網站服務商';
 	}
 
 	/**
