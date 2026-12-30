@@ -41,6 +41,9 @@ abstract class SiteDisabler {
 	/** @var string 等候其他訂閱停用同一個網站時的原因 */
 	const WAITING = '等候其他訂閱停用同一個網站';
 
+	/** @var string 有人手動啟用或停用，停用到此為止 */
+	const MANUAL = '已手動啟用或停用';
+
 	/**
 	 * 註冊確認結果與重試的 callback
 	 *
@@ -238,7 +241,7 @@ abstract class SiteDisabler {
 			? SiteState::STEP_DONE !== $state['step'] || $state['is_ours']
 			: SiteStarter::was_stopped_by_old_version( $subscription, $site_id );
 			if ( $is_stopped ) {
-				self::mark_done( $subscription, $site_id, false );
+				self::mark_done( $subscription, $site_id, false, null === $opened_by ? self::MANUAL : '' );
 				$previous[ $subscription_id ] = $state;
 			}
 		}
@@ -412,7 +415,8 @@ abstract class SiteDisabler {
 			return;
 		}
 
-		// 查狀態的期間另一筆可能也開始停用：兩筆都存了進度之後才比先後，只會有一筆送出
+		// 查狀態的期間另一筆可能也開始停用，再看一次能擋掉大部分的重複。
+		// 兩個程序在同一秒開始時仍可能都送出：停用兩次沒有影響，但先後回來的結果不可互相蓋掉（見下方與 finish()）
 		if ( self::wait_for_others( $subscription, $site_id, $state, $sending['sent_at'] ) ) {
 			return;
 		}
@@ -452,6 +456,11 @@ abstract class SiteDisabler {
 						'is_ours' => true,
 					]
 				);
+			}
+			// 同時停用的另一筆先看到網站停著，把這筆也記成「不是本站停的」：其實是這一次停的，要更正
+			$is_stopped_here = $sending['is_ours'] || ( $is_unknown && $state['was_open'] );
+			if ( $current && SiteState::STEP_DONE === $current['step'] && ! $current['is_ours'] && self::MANUAL !== $current['reason'] && $is_stopped_here ) {
+				self::finish( $subscription, $site_id, "已停用網站，{$label}", true );
 			}
 			return;
 		}
@@ -640,7 +649,7 @@ abstract class SiteDisabler {
 	 * @param string|null      $note         訂單備註
 	 * @return void
 	 */
-	private static function give_up( \WC_Subscription $subscription, string $site_id, array $state, string $reason, ?string $note = null ): void {
+	public static function give_up( \WC_Subscription $subscription, string $site_id, array $state, string $reason, ?string $note = null ): void {
 		SiteState::save(
 			$subscription,
 			$site_id,
@@ -762,18 +771,9 @@ abstract class SiteDisabler {
 	 * @return void
 	 */
 	private static function finish( \WC_Subscription $subscription, string $site_id, string $note, bool $is_ours, bool $is_open = false ): void {
-		self::mark_done( $subscription, $site_id, $is_ours );
+		$is_ours = SiteState::with_lock( $site_id, static fn(): bool => self::record_result( $subscription, $site_id, $is_ours, $is_open ) );
 		SiteState::note( $subscription, $note );
 
-		// 同樣管著這個網站的其他已結束訂閱，輪到它們的停用排程時不會再停一次
-		foreach ( self::find_related_ids( $site_id, $subscription->get_id() ) as $other_id ) {
-			$other = $other_id === $subscription->get_id() ? null : SiteState::reload( $other_id );
-			if ( $other && LiveBinding::is_ended( $other ) ) {
-				// 網站還停著：另一筆先前停用它的紀錄仍然成立，不可蓋掉，否則恢復時不會打開
-				$was_ours = ! $is_open && ! empty( SiteState::get( $other, $site_id )['is_ours'] );
-				self::mark_done( $other, $site_id, $is_ours || $was_ours );
-			}
-		}
 		if ( $is_ours ) {
 			// 停用期間，綁著同一個網站的另一筆訂閱恢復了
 			self::hand_over(
@@ -788,20 +788,54 @@ abstract class SiteDisabler {
 	}
 
 	/**
+	 * 把停用結果存到這筆與同樣管著這個網站的其他已結束訂閱，輪到它們的停用排程時不會再停一次
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @param string           $site_id      網站 id
+	 * @param bool             $is_ours      網站確定是這次停用的
+	 * @param bool             $is_open      確定網站現在開著
+	 * @return bool 網站確定是因為其中一筆結束而停用的
+	 */
+	private static function record_result( \WC_Subscription $subscription, string $site_id, bool $is_ours, bool $is_open ): bool {
+		$others = [];
+		foreach ( self::find_related_ids( $site_id, $subscription->get_id() ) as $other_id ) {
+			$other = $other_id === $subscription->get_id() ? null : SiteState::reload( $other_id );
+			if ( $other && LiveBinding::is_ended( $other ) ) {
+				$others[] = [ $other, SiteState::get( $other, $site_id ) ];
+			}
+		}
+		// 網站還停著：另一筆停用它的紀錄仍然成立，全部沿用，否則恢復時不會打開
+		foreach ( $others as [ , $state ] ) {
+			$is_ours = $is_ours || ( ! $is_open && ! empty( $state['is_ours'] ) );
+		}
+
+		self::mark_done( $subscription, $site_id, $is_ours );
+		foreach ( $others as [ $other, $state ] ) {
+			// 另一筆已送出、還沒有結果：網站可能就是它停的，留給它自己確認
+			if ( $is_ours || $is_open || SiteState::STEP_VERIFYING !== ( $state['step'] ?? '' ) ) {
+				self::mark_done( $other, $site_id, $is_ours );
+			}
+		}
+		return $is_ours;
+	}
+
+	/**
 	 * 記錄這次訂閱結束後不再自動停用這個網站
 	 *
 	 * @param \WC_Subscription $subscription 訂閱
 	 * @param string           $site_id      網站 id
 	 * @param bool             $is_ours      網站確定是這次停用的
+	 * @param string           $reason       有人手動操作時為 MANUAL
 	 * @return void
 	 */
-	private static function mark_done( \WC_Subscription $subscription, string $site_id, bool $is_ours ): void {
+	private static function mark_done( \WC_Subscription $subscription, string $site_id, bool $is_ours, string $reason = '' ): void {
 		SiteState::save(
 			$subscription,
 			$site_id,
 			[
 				...SiteState::NEW_STATE,
 				'step'    => SiteState::STEP_DONE,
+				'reason'  => $reason,
 				'is_ours' => $is_ours,
 			]
 		);

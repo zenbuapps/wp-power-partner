@@ -145,6 +145,47 @@ abstract class SiteState {
 	}
 
 	/**
+	 * 是否有等待中或執行中的排程
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @param string           $site_id      網站 id
+	 * @return bool
+	 */
+	public static function has_schedule( \WC_Subscription $subscription, string $site_id ): bool {
+		return \as_has_scheduled_action( self::RETRY_HOOK, self::retry_args( $subscription, $site_id ) );
+	}
+
+	/**
+	 * 目前這個進度的排程是否被人取消
+	 *
+	 * 存新進度時也會取消舊排程，所以要比對時間：時間相同才是這個進度自己的排程。
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @param string           $site_id      網站 id
+	 * @param State            $state        目前進度
+	 * @return bool
+	 */
+	public static function is_schedule_canceled( \WC_Subscription $subscription, string $site_id, array $state ): bool {
+		$query  = [
+			'hook'     => self::RETRY_HOOK,
+			'args'     => self::retry_args( $subscription, $site_id ),
+			'orderby'  => 'action_id',
+			'order'    => 'DESC',
+			'per_page' => 1,
+		];
+		$latest = \as_get_scheduled_actions( $query, 'ids' );
+		return $latest && $latest === \as_get_scheduled_actions(
+			[
+				...$query,
+				'status'       => 'canceled',
+				'date'         => $state['next_at'],
+				'date_compare' => '=',
+			],
+			'ids'
+		);
+	}
+
+	/**
 	 * 清除進度與等待中的排程
 	 *
 	 * @param \WC_Subscription $subscription 訂閱
@@ -155,6 +196,27 @@ abstract class SiteState {
 		self::unschedule( $subscription, $site_id );
 		$subscription->delete_meta_data( self::META_PREFIX . $site_id );
 		$subscription->save();
+	}
+
+	/**
+	 * 同一個網站一次只讓一個程序讀取並改寫進度，避免互相蓋掉
+	 *
+	 * 程序中斷時資料庫會自動釋放；等不到鎖仍照常執行，不可因此漏記結果。執行期間不可呼叫主機端。
+	 *
+	 * @template T
+	 * @param string        $site_id  網站 id
+	 * @param callable(): T $callback 要執行的動作
+	 * @return T
+	 */
+	public static function with_lock( string $site_id, callable $callback ): mixed {
+		global $wpdb;
+		$name = 'pp_site_' . md5( DB_NAME . $wpdb->prefix . $site_id );
+		$wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 10)', $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		try {
+			return $callback();
+		} finally {
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		}
 	}
 
 	/**

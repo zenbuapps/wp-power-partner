@@ -8,6 +8,7 @@ use J7\PowerPartner\Plugin;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 use J7\PowerPartner\Domains\Settings\Core\WatchSettingHooks;
+use J7\PowerPartner\Domains\Site\Services\SiteRecovery;
 use J7\PowerPartner\Domains\Email\Core\SubscriptionEmailHooks;
 use J7\PowerPartner\Product\SiteSync;
 
@@ -95,6 +96,9 @@ final class Compatibility {
 
 		// issue #22：一次性補排既有訂閱的 next_payment / trial_end 信
 		self::backfill_issue22_subscription_emails();
+
+		// issue #62：更新或退版期間到期的網站確認與重試會遺失，補排一次
+		SiteRecovery::schedule();
 
 		/**
 		 * ============== END 相容性代碼 ==============

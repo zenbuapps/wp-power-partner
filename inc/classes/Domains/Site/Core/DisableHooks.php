@@ -8,6 +8,7 @@ use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
 use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
+use J7\PowerPartner\Domains\Site\Services\SiteRecovery;
 use J7\PowerPartner\Domains\Site\Services\SiteStarter;
 use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
 use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
@@ -27,6 +28,7 @@ final class DisableHooks {
 	public function __construct() {
 		DisableSiteScheduler::register();
 		SiteDisabler::register();
+		SiteRecovery::register();
 
 		// 訂閱成功 -> 失敗時，排程 禁用網站
 		\add_action(Action::SUBSCRIPTION_FAILED->get_action_hook(), [ $this, 'schedule_disable_site' ], 10, 2);

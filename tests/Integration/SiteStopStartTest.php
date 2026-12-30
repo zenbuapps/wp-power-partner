@@ -13,6 +13,8 @@ use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Api\PowerCloudApiKey;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
 use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
+use J7\PowerPartner\Domains\Site\Services\SiteRecovery;
+use J7\PowerPartner\Domains\Site\Services\SiteState;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
 
@@ -83,6 +85,7 @@ class SiteStopStartTest extends TestCase {
 			'pre_http_request',
 			function ( $pre, $args, $url ) {
 				[ $code, $body ] = $this->handle( (string) ( $args['method'] ?? 'GET' ), (string) $url, (string) ( is_string( $args['body'] ?? '' ) ? $args['body'] : '' ) );
+				$this->notify( 'replied ' . ( 'GET' === ( $args['method'] ?? 'GET' ) ? 'query' : 'write' ) );
 				return 0 === $code ? new \WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) : [
 					'headers'  => [],
 					'body'     => $body,
@@ -174,6 +177,12 @@ class SiteStopStartTest extends TestCase {
 	}
 
 	private function notify( string $event ): void {
+		if ( \Fiber::getCurrent() ) {
+			// 正在執行的 hook 物件記著自己跑到哪，兩個模擬的程序不可共用同一個
+			$hook = $GLOBALS['wp_filter']['pre_http_request'];
+			\Fiber::suspend( $event );
+			$GLOBALS['wp_filter']['pre_http_request'] = $hook;
+		}
 		if ( $this->meanwhile ) {
 			( $this->meanwhile )( $event );
 		}
@@ -1198,5 +1207,368 @@ class SiteStopStartTest extends TestCase {
 		$this->set_status( $first, 'active' );
 		$this->run_both( $first, $second );
 		$this->assertTrue( $this->open[ self::WPCD ] );
+	}
+
+	// ========== 兩個程序同時停用同一站 ==========
+
+	/** 開始一個模擬的程序，之後以 advance() 逐步執行到指定的時間點 */
+	private function start_process( int $id, string $site_id ): \Fiber {
+		$hook = clone $GLOBALS['wp_filter']['pre_http_request'];
+		return new \Fiber(
+			static function () use ( $hook, $id, $site_id ): void {
+				$GLOBALS['wp_filter']['pre_http_request'] = $hook;
+				SiteDisabler::disable_all( \wcs_get_subscription( $id ), [ $site_id ] );
+			}
+		);
+	}
+
+	/** 執行到指定的事件發生；null 代表執行到完 */
+	private function advance( \Fiber $process, ?string $until ): void {
+		$event = $process->isStarted() ? $process->resume() : $process->start();
+		while ( ! $process->isTerminated() && $event !== $until ) {
+			$event = $process->resume();
+		}
+		$this->assertSame( null === $until, $process->isTerminated() );
+	}
+
+	/** @return array<string, array<int, mixed>> 儲存方式 × 架構與回應 × 恢復哪一筆 */
+	public function races(): array {
+		$rows = [];
+		foreach ( [ '先送出的' => 0, '後送出的' => 1 ] as $who => $index ) {
+			$rows[ "舊架構，恢復{$who}" ]   = [ self::WPCD, false, $index ];
+			$rows[ "舊架構逾時，恢復{$who}" ] = [ self::WPCD, true, $index ];
+			$rows[ "新架構，恢復{$who}" ]   = [ self::CLOUD, false, $index ];
+		}
+		return $this->with_storages( $rows );
+	}
+
+	/** 兩筆綁同一站、都已結束；第一個元素是 id 較大、會先送出的那筆 */
+	private function create_ended_two( string $site_id ): array {
+		$small = $this->create_subscription( [ $site_id ] );
+		$large = $this->create_subscription( [ $site_id ] );
+		$this->set_status( $small, 'cancelled' );
+		$this->set_status( $large, 'cancelled' );
+		return [ $large, $small ];
+	}
+
+	private function assert_opens_after_recovery( array $ids, int $index, string $site_id ): void {
+		$this->run_both( ...$ids );
+		$this->assertFalse( $this->open[ $site_id ] );
+		$this->set_status( $ids[ $index ], 'active' );
+		$this->run_both( ...$ids );
+		$this->assertTrue( $this->open[ $site_id ], $this->notes( $ids[ $index ] ) );
+	}
+
+	/** @dataProvider races */
+	public function test_另一筆送出後還沒有結果_不替它記成不是本站停的( string $storage, string $site_id, bool $is_timeout, int $index ): void {
+		$this->storage = $storage;
+		$ids           = $this->create_ended_two( $site_id );
+		$first         = $this->start_process( $ids[0], $site_id );
+		$this->advance( $first, 'replied write' );
+		$this->finish_jobs();
+
+		// 另一筆看到網站停著先記下結果；送出的那個程序中斷，由排好的排程接手
+		$small = \wcs_get_subscription( $ids[1] );
+		( new \ReflectionMethod( SiteDisabler::class, 'finish' ) )->invoke( null, $small, $site_id, '', false );
+		$this->assertSame( SiteState::STEP_VERIFYING, SiteState::get( SiteState::reload( $ids[0] ), $site_id )['step'] );
+		$this->assert_opens_after_recovery( $ids, $index, $site_id );
+	}
+
+	/** @dataProvider races */
+	public function test_同一秒兩筆都送出_後到的先存結果_恢復後仍會打開( string $storage, string $site_id, bool $is_timeout, int $index ): void {
+		$this->storage = $storage;
+		for ( $try = 0; $try < 5; $try++ ) {
+			$ids               = $this->create_ended_two( $site_id );
+			$this->requests    = [];
+			[ $first, $later ] = [ $this->start_process( $ids[0], $site_id ), $this->start_process( $ids[1], $site_id ) ];
+
+			// 較小的那筆查到網站開著，還沒存進度；較大的那筆已經送出，主機端做完了但回應還在路上
+			$this->advance( $later, 'replied query' );
+			$this->late_reply = $is_timeout ? [ 504, '' ] : null;
+			usleep( 1000000 - (int) ( 1000000 * fmod( microtime( true ), 1 ) ) );
+			$this->advance( $first, 'replied write' );
+			$this->finish_jobs();
+			$this->late_reply = null;
+			$this->advance( $later, null );
+			$this->advance( $first, null );
+			if ( 2 === count( $this->sent( 'stop' ) ) ) {
+				$this->assert_opens_after_recovery( $ids, $index, $site_id );
+				return;
+			}
+			// 跨到下一秒，沒有同時送出：重來一次
+			foreach ( $ids as $id ) {
+				\wcs_get_subscription( $id )->delete( true );
+			}
+			$this->open[ $site_id ] = true;
+		}
+		$this->fail( '沒有重現兩筆都送出' );
+	}
+
+	/** @dataProvider races */
+	public function test_同時停用_另一筆只看到網站停著就先存結果_恢復後仍會打開( string $storage, string $site_id, bool $is_timeout, int $index ): void {
+		$this->storage     = $storage;
+		$ids               = $this->create_ended_two( $site_id );
+		[ $first, $later ] = [ $this->start_process( $ids[0], $site_id ), $this->start_process( $ids[1], $site_id ) ];
+
+		$this->advance( $later, 'query' );
+		$this->late_reply = $is_timeout ? [ 504, '' ] : null;
+		$this->advance( $first, 'replied write' );
+		$this->finish_jobs();
+		$this->late_reply = null;
+		$this->advance( $later, null );
+		$this->advance( $first, null );
+		$this->assertCount( 1, $this->sent( 'stop' ) );
+		$this->assert_opens_after_recovery( $ids, $index, $site_id );
+	}
+
+	/** @dataProvider races */
+	public function test_同時停用_先送出的已存結果_另一筆才看到網站停著_恢復後仍會打開( string $storage, string $site_id, bool $is_timeout, int $index ): void {
+		$this->storage     = $storage;
+		$ids               = $this->create_ended_two( $site_id );
+		[ $first, $later ] = [ $this->start_process( $ids[0], $site_id ), $this->start_process( $ids[1], $site_id ) ];
+
+		$this->advance( $later, 'query' );
+		$this->late_reply = $is_timeout ? [ 504, '' ] : null;
+		$this->advance( $first, null );
+		$this->finish_jobs();
+		$this->late_reply = null;
+		$this->run_pending( self::RETRY, $ids[0] );
+		$this->advance( $later, null );
+		$this->assert_opens_after_recovery( $ids, $index, $site_id );
+	}
+
+	/** @dataProvider storages */
+	public function test_停用途中有人手動操作_恢復時仍以人的決定為準( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ self::WPCD ] );
+		$this->during( 'stop ' . self::WPCD, fn() => SiteDisabler::on_manual_toggle( self::WPCD ) );
+		$this->end_and_disable( $id );
+		$this->set_status( $id, 'active' );
+		$this->run_all( $id );
+		$this->assertSame( [], $this->sent( 'start' ) );
+	}
+
+	// ========== 補排遺失的確認與重試 ==========
+
+	private const RECOVER = 'power_partner/3.7.0/site/recover_retries';
+
+	/** 外掛停用期間排程到期：找不到 callback，被 ActionScheduler 標為失敗 */
+	private function lose_schedule( int $id ): void {
+		\remove_action( self::RETRY, [ SiteDisabler::class, 'retry_callback' ] );
+		$this->assertSame( 1, $this->run_pending( self::RETRY, $id ) );
+		SiteDisabler::register();
+		$this->assertSame( [], $this->pending( self::RETRY, $id ) );
+	}
+
+	/** 執行所有等待中的檢查，直到沒有下一批；回傳執行了幾批 */
+	private function run_recovery(): int {
+		SiteRecovery::schedule();
+		for ( $count = 0; $count < 30; $count++ ) {
+			$action_ids = \as_get_scheduled_actions( [ 'hook' => self::RECOVER, 'status' => 'pending', 'per_page' => -1 ], 'ids' );
+			if ( ! $action_ids ) {
+				return $count;
+			}
+			$this->assertCount( 1, $action_ids );
+			\ActionScheduler_QueueRunner::instance()->process_action( reset( $action_ids ) );
+		}
+		$this->fail( '檢查沒有結束' );
+	}
+
+	/** @param array<string, mixed> $state 直接寫入的進度，不排程 */
+	private function write_state( int $id, string $site_id, array $state ): void {
+		$subscription = \wcs_get_subscription( $id );
+		$subscription->update_meta_data( self::META . $site_id, [ ...SiteState::NEW_STATE, 'next_at' => time() - 3600, ...$state ] );
+		$subscription->save();
+	}
+
+	/** @dataProvider hosts */
+	public function test_等待啟用的排程遺失_補排後會打開( string $storage, string $site_id ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ $site_id ] );
+		$this->end_and_disable( $id );
+		$this->run_all( $id );
+		$this->start_replies = [ [ 500, '{"status":500,"message":"x"}' ] ];
+		$this->set_status( $id, 'active' );
+		$this->lose_schedule( $id );
+		$this->assertFalse( $this->open[ $site_id ] );
+
+		$requests = $this->requests;
+		$this->run_recovery();
+		$this->assertSame( $requests, $this->requests, '檢查本身不連主機端' );
+		$this->assertCount( 1, $this->pending( self::RETRY, $id ) );
+		$this->run_all( $id );
+		$this->assertTrue( $this->open[ $site_id ] );
+	}
+
+	/** @dataProvider hosts */
+	public function test_停用重試的排程遺失_補排後會停用( string $storage, string $site_id ): void {
+		$this->storage      = $storage;
+		$this->stop_replies = [ [ 500, '{"status":500,"message":"x"}' ] ];
+		$id                 = $this->create_subscription( [ $site_id ] );
+		$this->end_and_disable( $id );
+		$this->lose_schedule( $id );
+		$this->run_recovery();
+		$this->run_all( $id );
+		$this->assertFalse( $this->open[ $site_id ] );
+		$this->assertCount( 2, $this->sent( 'stop' ) );
+		$this->assertStringContainsString( '已停用網站', $this->notes( $id ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_只差確認停用結果的排程遺失_補排後記成已停用( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $id );
+		$this->lose_schedule( $id );
+		$this->run_recovery();
+		$this->run_all( $id );
+		$this->assertCount( 1, $this->sent( 'stop' ) );
+		$this->assertStringContainsString( '主機端已確認', $this->notes( $id ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_還有排程的不重複補排_重複檢查也只補一次( string $storage ): void {
+		$this->storage      = $storage;
+		$this->stop_replies = [ [ 500, '' ], [ 500, '' ] ];
+		$kept               = $this->create_subscription( [ self::CLOUD ] );
+		$lost               = $this->create_subscription( [ self::CLOUD2 ] );
+		$this->end_and_disable( $kept );
+		$this->end_and_disable( $lost );
+		$before = array_keys( $this->pending( self::RETRY, $kept ) );
+		$this->lose_schedule( $lost );
+
+		SiteRecovery::schedule();
+		SiteRecovery::schedule();
+		$this->run_recovery();
+		$added = array_keys( $this->pending( self::RETRY, $lost ) );
+		$this->assertCount( 1, $added );
+		$this->run_recovery();
+		$this->assertSame( $added, array_keys( $this->pending( self::RETRY, $lost ) ) );
+		$this->assertSame( $before, array_keys( $this->pending( self::RETRY, $kept ) ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_已續訂_改綁_已完成或已放棄的不補排( string $storage ): void {
+		$this->storage = $storage;
+		$cases         = [];
+		foreach ( [ 'pending', 'verifying', 'retrying' ] as $step ) {
+			$cases[] = [ 'active', $step, true ];
+			$cases[] = [ 'cancelled', $step, false ];
+		}
+		foreach ( [ 'done', 'failed', 'start_failed' ] as $step ) {
+			$cases[] = [ 'cancelled', $step, true ];
+			$cases[] = [ 'active', $step, true ];
+		}
+		$cases[] = [ 'cancelled', 'starting', true ];
+		$cases[] = [ 'active', 'starting', false ];
+
+		foreach ( $cases as $index => [ $status, $step, $is_bound ] ) {
+			$site_id = (string) ( 7000 + $index );
+			$id      = $this->create_subscription( [ $is_bound ? $site_id : '6999' ] );
+			$this->set_status_elsewhere( $id, $status );
+			\clean_post_cache( $id );
+			$this->write_state( $id, $site_id, [ 'step' => $step, 'is_ours' => true ] );
+			$ids[] = $id;
+		}
+		// 上一輪沒有打開的紀錄，本來就不需要排程
+		$ids[] = $id = $this->create_subscription( [ self::WPCD ] );
+		$this->set_status( $id, 'cancelled' );
+		$this->write_state( $id, self::WPCD, [ 'next_at' => 0, 'is_ours' => true ] );
+
+		$this->run_recovery();
+		foreach ( $ids as $index => $id ) {
+			$this->assertSame( [], $this->pending( self::RETRY, $id ), (string) \wp_json_encode( $cases[ $index ] ?? 'pending' ) );
+		}
+		$this->assertSame( [], $this->requests );
+	}
+
+	/** @dataProvider storages */
+	public function test_等待啟用的先補_每批限量_全部只補一次( string $storage ): void {
+		$this->storage = $storage;
+		$total         = SiteRecovery::BATCH_SIZE + 5;
+		$ended         = $this->create_subscription( array_map( 'strval', range( 8001, 8000 + $total ) ) );
+		$live          = $this->create_subscription( [ self::WPCD ] );
+		$this->set_status( $ended, 'cancelled' );
+		$subscription = \wcs_get_subscription( $ended );
+		foreach ( range( 8001, 8000 + $total ) as $site_id ) {
+			$subscription->update_meta_data( self::META . $site_id, [ ...SiteState::NEW_STATE, 'step' => 'retrying', 'next_at' => time() - 3600 ] );
+		}
+		$subscription->save();
+		$this->write_state( $live, self::WPCD, [ 'step' => 'starting', 'is_ours' => true ] );
+
+		SiteRecovery::run();
+		$this->assertCount( 1, $this->pending( self::RETRY, $live ) );
+		$this->assertCount( 0, $this->pending( self::RETRY, $ended ) );
+		$this->run_pending_recovery_once();
+		$this->assertCount( SiteRecovery::BATCH_SIZE, $this->pending( self::RETRY, $ended ) );
+		$times = array_map( static fn( $action ): int => $action->get_schedule()->get_date()->getTimestamp(), $this->pending( self::RETRY, $ended ) );
+		sort( $times );
+		$this->assertGreaterThanOrEqual( ( SiteRecovery::BATCH_SIZE - 1 ) * SiteRecovery::SPACING, end( $times ) - $times[0], '分散送出' );
+		$this->run_pending_recovery_once();
+		$this->assertCount( $total, $this->pending( self::RETRY, $ended ) );
+		$this->assertSame( [], \as_get_scheduled_actions( [ 'hook' => self::RECOVER, 'status' => 'pending' ], 'ids' ) );
+	}
+
+	private function run_pending_recovery_once(): void {
+		$action_ids = \as_get_scheduled_actions( [ 'hook' => self::RECOVER, 'status' => 'pending' ], 'ids' );
+		$this->assertCount( 1, $action_ids );
+		\ActionScheduler_QueueRunner::instance()->process_action( reset( $action_ids ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_有人取消排程就不補排_留下提示( string $storage ): void {
+		$this->storage      = $storage;
+		$this->stop_replies = [ [ 500, '' ] ];
+		$stopping           = $this->create_subscription( [ self::CLOUD ] );
+		$this->end_and_disable( $stopping );
+		$starting = $this->create_subscription( [ self::WPCD ] );
+		$this->end_and_disable( $starting );
+		$this->start_replies = [ [ 500, '{"status":500,"message":"x"}' ] ];
+		$this->set_status( $starting, 'active' );
+		foreach ( [ $stopping, $starting ] as $id ) {
+			\ActionScheduler::store()->cancel_action( array_key_first( $this->pending( self::RETRY, $id ) ) );
+		}
+
+		$this->run_recovery();
+		foreach ( [ [ $stopping, self::CLOUD, 'failed' ], [ $starting, self::WPCD, 'start_failed' ] ] as [ $id, $site_id, $step ] ) {
+			$this->assertSame( [], $this->pending( self::RETRY, $id ) );
+			$this->assertSame( $step, $this->listed( $site_id )['progress']['step'] );
+			$this->assertStringContainsString( '排程已被手動取消', $this->notes( $id ) );
+		}
+	}
+
+	/** @dataProvider storages */
+	public function test_送出的那筆排程遺失_補排後另一筆不用再等一天( string $storage ): void {
+		$this->storage      = $storage;
+		$this->stop_replies = [ [ 500, '' ] ];
+		$ids                = [ $this->create_subscription( [ self::CLOUD ] ), $this->create_subscription( [ self::CLOUD ] ) ];
+		$this->end_both( ...$ids );
+		$this->lose_schedule( $ids[0] );
+		$this->run_recovery();
+		$next_at = \wcs_get_subscription( $ids[0] )->get_meta( self::META . self::CLOUD )['next_at'];
+		$this->assertLessThanOrEqual( time() + SiteDisabler::RETRY_DELAYS[0], $next_at );
+
+		// 只跑先送出的那筆就停好，等著的那筆也一起完成
+		$this->run_all( $ids[0] );
+		$this->assertFalse( $this->open[ self::CLOUD ] );
+		$this->assertSame( [], $this->pending( self::RETRY, $ids[1] ) );
+		$this->assertCount( 2, $this->sent( 'stop' ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_每日排程_啟用外掛與版本變更都會排一次檢查( string $storage ): void {
+		$this->storage = $storage;
+		$triggers      = [
+			fn() => \do_action( \J7\PowerPartner\Domains\Billing\Core\DailyBillingCron::CRON_HOOK ),
+			fn() => \J7\PowerPartner\Plugin::instance()->activate(),
+			fn() => \J7\PowerPartner\Compatibility\Compatibility::compatibility(),
+		];
+		foreach ( $triggers as $trigger ) {
+			\as_unschedule_all_actions( self::RECOVER );
+			$trigger();
+			$trigger();
+			$this->assertCount( 1, \as_get_scheduled_actions( [ 'hook' => self::RECOVER, 'status' => 'pending' ], 'ids' ) );
+		}
+		$this->assertNotFalse( \has_action( self::RECOVER, [ SiteRecovery::class, 'run' ] ) );
 	}
 }
