@@ -8,6 +8,7 @@ use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Product\DataTabs\LinkedLC;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
+use J7\PowerPartner\ShopSubscription;
 
 /**
  * 同一張訂單拆成多筆訂閱時（WCS 混合結帳、訂閱切換），判斷網站屬於哪一筆
@@ -38,18 +39,63 @@ abstract class SiteOwnership {
 		if ( null === $sibling_ids ) {
 			return '無法確認同一張訂單是否還有其他訂閱';
 		}
-		$live_ids = LiveBinding::filter_live( $sibling_ids );
+		$parent_order = $subscription->get_parent();
+		$live_ids     = LiveBinding::filter_live( $sibling_ids );
+		if ( in_array( $site_id, array_map( 'strval', ShopSubscription::get_linked_site_ids( $subscription->get_id() ) ), true ) ) {
+			// 目前綁在這筆訂閱，而且另一筆曾明確解除過它：經銷商已經決定歸屬，不再看原始開站紀錄
+			$live_ids = array_values( array_filter( $live_ids, static fn( int $id ): bool => ! self::has_unlinked( $id, $site_id ) ) );
+			if ( $parent_order instanceof \WC_Order && self::is_foreign_site( $parent_order, $site_id ) ) {
+				return null;
+			}
+		}
 		if ( ! $live_ids ) {
 			return null;
 		}
 
-		$parent_order = $subscription->get_parent();
-		$owner_id     = $parent_order instanceof \WC_Order ? self::get_site_owner_id( $parent_order, $site_id, [ $subscription->get_id(), ...$sibling_ids ] ) : null;
+		$owner_id = $parent_order instanceof \WC_Order ? self::get_site_owner_id( $parent_order, $site_id, [ $subscription->get_id(), ...$sibling_ids ] ) : null;
 		if ( null === $owner_id ) {
 			return '同一張訂單還有其他有效訂閱 #' . implode( '、#', $live_ids ) . '，無法判斷網站屬於哪一筆；這些訂閱都結束後如需停用，請手動處理';
 		}
 
 		return in_array( $owner_id, $live_ids, true ) ? "屬於同一張訂單的其他有效訂閱 #{$owner_id}" : null;
+	}
+
+	/**
+	 * 訂閱是否曾明確解除過這個網站的綁定
+	 *
+	 * @param int    $subscription_id 訂閱 id
+	 * @param string $site_id         網站 id
+	 * @return bool
+	 */
+	private static function has_unlinked( int $subscription_id, string $site_id ): bool {
+		$subscription = \wcs_get_subscription( $subscription_id );
+		return $subscription instanceof \WC_Subscription && in_array( $site_id, ShopSubscription::get_unlinked_site_ids( $subscription ), true );
+	}
+
+	/**
+	 * 網站是否確定不是這張訂單開的（經銷商在後台手動加綁的）
+	 *
+	 * 每個可能開過站的項目都有開站完成標記與網站 id 才能確定；
+	 * 沒有標記的是舊版開的站，當時可能重複開站而只留下最後一筆紀錄。
+	 *
+	 * @param \WC_Order $parent_order 父訂單
+	 * @param string    $site_id      網站 id
+	 * @return bool
+	 */
+	private static function is_foreign_site( \WC_Order $parent_order, string $site_id ): bool {
+		$has_site_item = false;
+		foreach ( self::get_line_items( $parent_order ) as $item ) {
+			if ( ! self::may_have_site( $item ) ) {
+				continue;
+			}
+			$recorded_id = self::get_recorded_site_id( $item );
+			if ( '' === $recorded_id || $recorded_id === $site_id || ! $item->get_meta( SiteSync::SITE_SYNC_DONE_META_KEY ) ) {
+				return false;
+			}
+			$has_site_item = true;
+		}
+		// 沒有開過站的項目時，訂單上也不能有開站紀錄
+		return $has_site_item || ! SiteSync::get_create_site_responses( $parent_order );
 	}
 
 	/**

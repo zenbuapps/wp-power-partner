@@ -634,4 +634,76 @@ class SiteOwnershipDisableTest extends TestCase {
 		$this->assertStringContainsString( '如需停用請手動處理：' . self::X . '、5001', $notes );
 		$this->assertStringNotContainsString( '手動處理：' . self::Y, $notes );
 	}
+
+	// ========== 改綁、加綁之後的歸屬 ==========
+
+	/** @dataProvider storages */
+	public function test_混合結帳的站改綁到同一張訂單的另一筆後跟著新訂閱( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$this->bind( $a, self::Y );
+		$this->assertSame( [ [ self::X, self::Y ], [] ], [ $this->sites( $a ), $this->sites( $b ) ] );
+
+		$this->assertSame( [ 'stop ' . self::X, 'stop ' . self::Y ], $this->cancel( $a ) );
+		$this->assertSame( [ 'start ' . self::X, 'start ' . self::Y ], $this->recover( $a ) );
+		$this->assertSame( [], $this->cancel( $b ) );
+		$this->assertSame( [], $this->recover( $b ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳的站改綁到別張訂單的訂閱後跟著新訂閱( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$new                 = $this->create_subscription( [] );
+		$this->bind( $new, self::Y );
+
+		$this->assertSame( [], $this->cancel( $b ) );
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $new ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳的訂閱加綁別處的站後照常停用( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$this->bind( $a, 'manual-uuid' );
+		$this->bind( $a, '5001' );
+
+		$this->assertSame( [ 'stop ' . self::X, 'stop manual-uuid', 'stop 5001' ], $this->cancel( $a ) );
+		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $b ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_沒有開站完成標記的舊訂單_對不上紀錄的站仍保守保留( string $storage ): void {
+		$this->storage             = $storage;
+		[ $order, [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		foreach ( $order->get_items() as $item ) {
+			$item->delete_meta_data( SiteSync::SITE_SYNC_DONE_META_KEY );
+			$item->save();
+		}
+		$this->bind( $a, 'unknown-uuid' );
+
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->assertStringContainsString( '保留網站，未停用：unknown-uuid（', $this->notes( $a ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳_WPCD_手動分開後各自停用( string $storage ): void {
+		$this->storage             = $storage;
+		[ $order, [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'wpcd' ), $this->create_product( 'year', 'wpcd' ) ] );
+		$this->wpcd_callback( $order, '5001' );
+		$this->wpcd_callback( $order, '5002' );
+		[ $holder, $other ] = $this->sites( $a ) ? [ $a, $b ] : [ $b, $a ];
+		$this->bind( $other, '5002' );
+
+		$this->assertSame( [ 'stop 5002' ], $this->cancel( $other ) );
+		$this->recover( $other );
+		// 5001 從來沒有明確指定給誰，仍保留
+		$this->assertSame( [], $this->cancel( $holder ) );
+	}
+
+	/** 後台把一個網站綁到訂閱，並從其他訂閱移除 */
+	private function bind( int $id, string $site_id ): void {
+		$this->assertTrue( ShopSubscription::change_linked_site_ids( $id, [ ...$this->sites( $id ), $site_id ] ) );
+	}
 }
