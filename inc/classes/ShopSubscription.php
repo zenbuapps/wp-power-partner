@@ -10,6 +10,7 @@ namespace J7\PowerPartner;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\Utils\Base;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
+use J7\PowerPartner\Domains\Subscription\Utils\Base as SubscriptionUtils;
 
 
 /**
@@ -43,6 +44,17 @@ final class ShopSubscription {
 	 */
 	const LINKED_SITE_IDS_UPDATED_ACTION = 'pp_linked_site_ids_updated';
 
+
+	/**
+	 * 綁定被清空的標記（'1'），再次綁定網站時移除
+	 *
+	 * 沒有任何綁定時，停用網站會退回去讀原始訂單的開站紀錄（相容沒有 pp_linked_site_ids 的舊資料）。
+	 * 明確解綁的訂閱不可走那條路，否則會停掉已經改綁給別人的網站。
+	 */
+	const LINKED_SITES_CLEARED_META_KEY = 'pp_linked_site_ids_cleared';
+
+	/** 曾經綁定、後來解除的網站 id，一個一筆；再次綁定時移除。只用來在備註提醒需要手動停用的網站 */
+	const UNLINKED_SITE_IDS_META_KEY = 'pp_unlinked_site_ids';
 
 	/** Constructor */
 	public function __construct() {
@@ -137,6 +149,24 @@ final class ShopSubscription {
 	}
 
 	/**
+	 * 曾經綁定、後來解除的網站 id
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @return array<int, string>
+	 */
+	public static function get_unlinked_site_ids( \WC_Subscription $subscription ): array {
+		$meta_data = $subscription->get_meta( self::UNLINKED_SITE_IDS_META_KEY, false );
+		$site_ids  = [];
+		foreach ( is_array( $meta_data ) ? $meta_data : [] as $meta ) {
+			$value = $meta instanceof \WC_Meta_Data ? $meta->__get( 'value' ) : null;
+			if ( is_scalar( $value ) ) {
+				$site_ids[] = (string) $value;
+			}
+		}
+		return $site_ids;
+	}
+
+	/**
 	 * Update linked site ids
 	 * 更新訂單網站的 site id
 	 *
@@ -164,6 +194,20 @@ final class ShopSubscription {
 		// 添加新的 meta（每個 site_id 一筆）
 		foreach ( $linked_site_ids as $site_id ) {
 			$subscription->add_meta_data( SiteSync::LINKED_SITE_IDS_META_KEY, (string) $site_id, false );
+		}
+
+		$to_string         = static fn( $id ): string => is_scalar( $id ) ? (string) $id : '';
+		$unlinked_site_ids = [ ...self::get_unlinked_site_ids( $subscription ), ...array_map( $to_string, array_values( $old_linked_site_ids ) ) ];
+		$unlinked_site_ids = array_diff( array_unique( $unlinked_site_ids ), array_map( $to_string, $linked_site_ids ), [ '' ] );
+		$subscription->delete_meta_data( self::UNLINKED_SITE_IDS_META_KEY );
+		foreach ( $unlinked_site_ids as $site_id ) {
+			$subscription->add_meta_data( self::UNLINKED_SITE_IDS_META_KEY, $site_id );
+		}
+
+		if ( $linked_site_ids ) {
+			$subscription->delete_meta_data( self::LINKED_SITES_CLEARED_META_KEY );
+		} else {
+			$subscription->update_meta_data( self::LINKED_SITES_CLEARED_META_KEY, '1' );
 		}
 
 		// 記錄變更
@@ -242,6 +286,55 @@ final class ShopSubscription {
 	}
 
 	/**
+	 * 把一個網站綁到指定的訂閱，保留該訂閱原本已綁的網站（issue #60）
+	 *
+	 * 一個網站只屬於一張訂閱，所以會從其他訂閱移除；其他訂閱的其他網站不受影響。
+	 * 先綁新訂閱、再從舊訂閱移除：中途失敗時網站不會變成不屬於任何訂閱（訂閱到期也不會停用）。
+	 *
+	 * @param int    $subscription_id 訂閱 id
+	 * @param string $site_id         網站 id
+	 * @return bool 綁定完成（含原本就已綁定）
+	 */
+	public static function append_linked_site_id( int $subscription_id, string $site_id ): bool {
+		try {
+			$linked_site_ids = array_values( self::get_linked_site_ids( $subscription_id ) );
+			if ( ! in_array( $site_id, $linked_site_ids, true ) ) {
+				self::update_linked_site_ids( $subscription_id, [ ...$linked_site_ids, $site_id ] );
+			}
+
+			foreach ( self::find_subscription_ids_by_site_id( $site_id ) as $other_id ) {
+				if ( $other_id === $subscription_id ) {
+					continue;
+				}
+				$other_site_ids = array_values( self::get_linked_site_ids( $other_id ) );
+				self::update_linked_site_ids( $other_id, array_values( array_filter( $other_site_ids, static fn( $id ): bool => $id !== $site_id ) ) );
+			}
+
+			return in_array( $site_id, self::get_linked_site_ids( $subscription_id ), true );
+		} catch ( \Throwable $th ) {
+			Plugin::logger(
+				"append_linked_site_id error: {$th->getMessage()}",
+				'error',
+				[
+					'subscription_id' => $subscription_id,
+					'site_id'         => $site_id,
+				]
+			);
+			return false;
+		}
+	}
+
+	/**
+	 * 找出綁定了指定網站的訂閱
+	 *
+	 * @param mixed $site_id 網站 id
+	 * @return array<int, int> 訂閱 ids
+	 */
+	private static function find_subscription_ids_by_site_id( mixed $site_id ): array {
+		return SubscriptionUtils::find_ids_by_meta( SiteSync::LINKED_SITE_IDS_META_KEY, is_scalar( $site_id ) ? (string) $site_id : '' );
+	}
+
+	/**
 	 * Remove linked site ids
 	 * 移除訂單網站的 site id
 	 *
@@ -254,19 +347,9 @@ final class ShopSubscription {
 			$subscription_ids_to_check = [];
 
 			foreach ( $linked_site_ids as $site_id ) {
-				$args = [
-					'post_type'      => self::POST_TYPE,
-					'posts_per_page' => -1,
-					'post_status'    => 'any',
-					'fields'         => 'ids',
-					'meta_key'       => SiteSync::LINKED_SITE_IDS_META_KEY,
-					'meta_value'     => (string) $site_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				];
-
-				$subscription_ids          = \get_posts( $args );
 				$subscription_ids_to_check = [
 					...$subscription_ids_to_check,
-					...$subscription_ids,
+					...self::find_subscription_ids_by_site_id( $site_id ),
 				];
 			}
 

@@ -8,6 +8,7 @@ use J7\WpUtils\Classes\WP;
 use J7\WpUtils\Classes\ApiBase;
 use J7\WpUtils\Classes\General;
 use J7\PowerPartner\Domains\Cloud\Services\CloudClient as CloudApi;
+use J7\PowerPartner\Domains\LC\Services\SubscriptionLicenseCodes;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 
 /** Class Api */
@@ -153,16 +154,7 @@ final class Api extends ApiBase {
 	 * @return array<int, int>
 	 */
 	public function get_related_subscriptions( int $lc_id ): array {
-		$args  = [
-			'post_type'      => 'shop_subscription',
-			'post_status'    => 'any',
-			'posts_per_page' => -1,
-			'fields'         => 'ids',
-			'meta_key'       => 'lc_id',
-			'meta_value'     => $lc_id,
-		];
-		$query = new \WP_Query($args);
-		return array_map(static fn( $post ): int => $post instanceof \WP_Post ? $post->ID : (int) $post, $query->posts);
+		return SubscriptionLicenseCodes::find_subscription_ids( $lc_id );
 	}
 
 	/**
@@ -238,7 +230,8 @@ final class Api extends ApiBase {
 			$subscription = \wcs_get_subscription($subscription_id);
 			if ($subscription) {
 				$results[] = [
-					'id'   => $subscription_id,
+					// query string 的 id 是字串；一律回傳整數，與 CloudServer 授權碼的 subscription_id 型別一致
+					'id'   => $subscription->get_id(),
 					'time' => $subscription->get_time( 'next_payment' ),
 				];
 			}
