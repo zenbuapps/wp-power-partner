@@ -12,6 +12,7 @@ use J7\PowerPartner\Domains\LC\Services\ExpireHandler;
 use J7\PowerPartner\Domains\LC\Services\SubscriptionLicenseCodes;
 use J7\PowerPartner\Plugin;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
+use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 
 /**
  * LC 生命週期
@@ -51,6 +52,14 @@ final class LifeCycle {
 	 * @return void
 	 */
 	public function subscription_failed( \WC_Subscription $subscription, array $args ): void {
+		// 升級相容程式會對「更新前就已取消」的訂閱重新觸發這個 hook 來重排關站，
+		// 那不是狀態轉換，不可因為更新而開始停用授權碼
+		$from_status = $args['from_status'] ?? null;
+		$from_status = is_string( $from_status ) ? Status::tryFrom( $from_status ) : $from_status;
+		if ( $from_status instanceof Status && $from_status->is_failed() ) {
+			return;
+		}
+
 		$expire_handler = new ExpireHandler( $subscription );
 		$expire_handler->maybe_unschedule('', true);
 		$expire_handler->schedule_single( time() + self::DELAY_TIME );

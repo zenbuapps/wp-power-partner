@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace J7\PowerPartner\Domains\LC\Services;
 
 use J7\Powerhouse\Domains\AsSchedulerHandler\Shared\Base;
+use J7\Powerhouse\Domains\Subscription\Shared\Enums\Status;
 use J7\PowerPartner\Domains\Cloud\Services\CloudClient as CloudApi;
 use J7\PowerPartner\Domains\LC\Core\LifeCycle;
 use J7\WpUtils\Classes\General;
@@ -70,10 +71,21 @@ final class ExpireHandler extends Base {
 			return;
 		}
 
-		// 排程到執行之間可能已改綁到別的訂閱，只停用仍綁定的
-		$lc_ids = SubscriptionLicenseCodes::only_bound( $subscription, $args['lc_ids'] );
+		// 排程到執行之間隔了 4 小時，再確認一次狀態；垃圾桶是取消之後才進去的
+		$status = $subscription->get_status();
+		if ( ! in_array( $status, [ Status::CANCELLED->value, Status::EXPIRED->value, 'trash' ], true ) ) {
+			$subscription->add_order_note( '未停用授權碼：訂閱目前不是已取消或已過期（' . \wcs_get_subscription_status_name( $status ) . '）' );
+			return;
+		}
+
+		[ 'expire' => $lc_ids, 'keep' => $kept ] = SubscriptionLicenseCodes::partition_expirable( $subscription, $args['lc_ids'] );
+		if ( $kept ) {
+			$subscription->add_order_note( '保留授權碼，未停用：' . implode( '、', $kept ) );
+		}
 		if ( ! $lc_ids ) {
-			self::add_skipped_note( $subscription );
+			if ( ! $kept ) {
+				self::add_skipped_note( $subscription );
+			}
 			return;
 		}
 
@@ -96,7 +108,7 @@ final class ExpireHandler extends Base {
 		$body = \wp_remote_retrieve_body($response);
 		$data = General::json_parse($body, []);
 
-		$subscription->add_order_note("站長路可《過期》授權碼 成功: \n" . WP::array_to_html( is_array($data) ? $data : [] ));
+		$subscription->add_order_note('站長路可《過期》授權碼 成功（#' . implode( '、#', $lc_ids ) . "）: \n" . WP::array_to_html( is_array($data) ? $data : [] ));
 	}
 
 	/**
@@ -109,7 +121,7 @@ final class ExpireHandler extends Base {
 		$bound_ids = SubscriptionLicenseCodes::get_ids( $subscription );
 		$subscription->add_order_note(
 			$bound_ids
-				? '未送出《過期》授權碼請求：這次沒有可停用的授權碼，此訂閱目前綁定的授權碼 #' . implode( ', #', $bound_ids ) . ' 狀態維持不變'
+				? '未送出《過期》授權碼請求：這次排程沒有可停用的授權碼，此訂閱目前綁定的授權碼 #' . implode( ', #', $bound_ids ) . ' 狀態維持不變'
 				: '未送出《過期》授權碼請求：此訂閱沒有綁定授權碼'
 		);
 	}

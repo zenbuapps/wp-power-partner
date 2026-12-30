@@ -11,6 +11,7 @@ declare( strict_types=1 );
 namespace Tests\Integration;
 
 use Automattic\WooCommerce\Internal\DataStores\Orders\DataSynchronizer;
+use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Domains\LC\Core\Api;
 use J7\PowerPartner\Domains\LC\Services\ExpireHandler;
@@ -152,6 +153,16 @@ class LcOrderStorageTest extends TestCase {
 		}
 	}
 
+	/** 直接改資料庫的狀態，不觸發狀態轉換 */
+	private function force_status( int $id, string $status ): void {
+		global $wpdb;
+		$db_status = 'trash' === $status ? $status : "wc-{$status}";
+		$wpdb->update( $wpdb->posts, [ 'post_status' => $db_status ], [ 'ID' => $id ] );
+		$wpdb->update( "{$wpdb->prefix}wc_orders", [ 'status' => $db_status ], [ 'id' => $id ] );
+		\wp_cache_flush();
+		$this->assertSame( $status, $this->subscription( $id )->get_status() );
+	}
+
 	/** @return array<int, \ActionScheduler_Action> 等待中的停用排程 */
 	private function pending(): array {
 		return \as_get_scheduled_actions(
@@ -193,10 +204,6 @@ class LcOrderStorageTest extends TestCase {
 		$cases = [];
 		foreach ( [ self::LEGACY, self::HPOS_SYNC, self::HPOS_ONLY ] as $storage ) {
 			foreach ( $paths as $name => [ $steps, $expected ] ) {
-				if ( self::HPOS_ONLY === $storage ) {
-					// 刻意保留：在 HPOS 下建立的訂閱本來就不會真的停用授權碼，更新後不可突然開始停用
-					$expected = array_values( array_filter( $expected, static fn( $request ) => 'expire' !== $request[0] ) );
-				}
 				$cases[ "{$storage}：{$name}" ] = [ $storage, $steps, $expected ];
 			}
 		}
@@ -236,7 +243,7 @@ class LcOrderStorageTest extends TestCase {
 		$this->assertSame( [ [ 'expire', [ '101', '102' ] ], [ 'recover', [ '101', '102' ] ] ], $this->requests );
 	}
 
-	/** postmeta 停在搬移當下：101 已解綁不可停用，103 沒停用過但重啟要包含 */
+	/** postmeta 停在搬移當下：101 已解綁不可停用，後來加綁的 103 要停用 */
 	public function test_搬移後改過綁定時不停用已解綁的授權碼(): void {
 		$id           = $this->create_migrated_subscription( [ '101', '102' ], self::HPOS_ONLY );
 		$subscription = $this->subscription( $id );
@@ -246,7 +253,7 @@ class LcOrderStorageTest extends TestCase {
 
 		$this->transition( $id, [ 'cancelled', 'RUN', 'pending-cancel', 'active' ] );
 
-		$this->assertSame( [ [ 'expire', [ '102' ] ], [ 'recover', [ '102', '103' ] ] ], $this->requests );
+		$this->assertSame( [ [ 'expire', [ '102', '103' ] ], [ 'recover', [ '102', '103' ] ] ], $this->requests );
 	}
 
 	/** @return array<string, array{0: string}> */
@@ -315,14 +322,150 @@ class LcOrderStorageTest extends TestCase {
 		$this->assertStringNotContainsString( '《過期》授權碼 成功', $this->notes( $id ) );
 	}
 
-	public function test_HPOS關閉同步時備註說明仍綁定的授權碼維持不變(): void {
-		$this->storage = self::HPOS_ONLY;
+	/** @return array<string, array{0: string, 1: string}> */
+	public function provide_other_status(): array {
+		$cases = [];
+		foreach ( [ self::LEGACY, self::HPOS_SYNC, self::HPOS_ONLY ] as $storage ) {
+			foreach ( [ 'active', 'on-hold', 'pending-cancel', 'pending', 'switched', 'trash', 'cancelled', 'expired' ] as $status ) {
+				$cases[ "{$storage}：另一筆是 {$status}" ] = [ $storage, $status ];
+			}
+		}
+		return $cases;
+	}
+
+	/**
+	 * 舊版換綁留下的重複綁定：只有另一筆明確已取消或到期才停用
+	 *
+	 * @dataProvider provide_other_status
+	 */
+	public function test_仍綁在其他有效訂閱的授權碼不停用( string $storage, string $other_status ): void {
+		$this->storage = $storage;
 		$id            = $this->create_subscription( [ '101', '102' ] );
+		$other_id      = $this->create_subscription( [ '101' ] );
+		$this->force_status( $other_id, $other_status );
 
 		$this->transition( $id, [ 'cancelled', 'RUN' ] );
 
+		if ( in_array( $other_status, [ 'cancelled', 'expired' ], true ) ) {
+			$this->assertSame( [ [ 'expire', [ '101', '102' ] ] ], $this->requests );
+			return;
+		}
+		$this->assertSame( [ [ 'expire', [ '102' ] ] ], $this->requests );
+		$notes = $this->notes( $id );
+		$this->assertStringContainsString( "保留授權碼，未停用：#101（仍綁在其他有效訂閱 #{$other_id}）", $notes );
+		$this->assertStringContainsString( '《過期》授權碼 成功（#102）', $notes );
+	}
+
+	/** @dataProvider provide_storages */
+	public function test_全部授權碼都要保留時不送請求( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ '101' ] );
+		$other_id      = $this->create_subscription( [ '101' ] );
+
+		$this->transition( $id, [ 'cancelled', 'RUN' ] );
+		$this->assertSame( [], $this->requests );
+		$this->assertStringNotContainsString( '《過期》', $this->notes( $id ) );
+
+		// 最後一筆有效訂閱也取消時才停用
+		$this->transition( $other_id, [ 'cancelled', 'RUN' ] );
+		$this->assertSame( [ [ 'expire', [ '101' ] ] ], $this->requests );
+	}
+
+	/** @dataProvider provide_storages */
+	public function test_查不出其他綁定時不停用( string $storage ): void {
+		global $wpdb;
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ '101' ] );
+		$this->transition( $id, [ 'cancelled' ] );
+
+		$break = static fn( $sql ) => str_contains( $sql, 'SELECT DISTINCT' ) && str_contains( $sql, 'lc_id' ) ? 'SELECT broken FROM no_such_table' : $sql;
+		\add_filter( 'query', $break );
+		$suppress = $wpdb->suppress_errors( true );
+		$this->transition( $id, [ 'RUN' ] );
+		$wpdb->suppress_errors( $suppress );
+		\remove_filter( 'query', $break );
+
+		$this->assertSame( [], $this->requests );
+		$this->assertStringContainsString( '#101（無法確認是否綁在其他訂閱）', $this->notes( $id ) );
+	}
+
+	/** @dataProvider provide_storages */
+	public function test_執行當下訂閱不是已取消或到期就不停用( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ '101' ] );
+
+		$this->transition( $id, [ 'cancelled', 'pending-cancel', 'RUN' ] );
+
+		$this->assertSame( [], $this->requests );
+		$this->assertStringContainsString( '未停用授權碼：訂閱目前不是已取消或已過期', $this->notes( $id ) );
+	}
+
+	/** @dataProvider provide_storages */
+	public function test_取消後移到垃圾桶仍會停用( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ '101' ] );
+		$this->transition( $id, [ 'cancelled' ] );
+		$this->force_status( $id, 'trash' );
+
+		$this->transition( $id, [ 'RUN' ] );
+
+		$this->assertSame( [ [ 'expire', [ '101' ] ] ], $this->requests );
+	}
+
+	/** 舊版在 HPOS 關閉同步時排入的是空清單，更新後執行不可改讀目前綁定的授權碼 */
+	public function test_更新前已排入的停用不會停用授權碼(): void {
+		$this->storage = self::HPOS_ONLY;
+		$id            = $this->create_subscription( [ '101', '102' ] );
+		$this->force_status( $id, 'cancelled' );
+		\as_schedule_single_action(
+			time() + HOUR_IN_SECONDS,
+			self::EXPIRE_HOOK,
+			[
+				[
+					'lc_ids'          => [],
+					'subscription_id' => $id,
+				],
+			]
+		);
+
+		$this->transition( $id, [ 'RUN' ] );
+
+		$this->assertSame( [], $this->requests );
 		$this->assertStringContainsString( '#101, #102 狀態維持不變', $this->notes( $id ) );
-		$this->assertStringNotContainsString( '《過期》授權碼 成功', $this->notes( $id ) );
+	}
+
+	/**
+	 * Compatibility 升級時會以 from_status = 'cancelled' 重新觸發，讓舊的關站排程改用新 hook
+	 *
+	 * @dataProvider provide_storages
+	 */
+	public function test_升級時重新觸發的失敗事件不排入停用( string $storage ): void {
+		$this->storage = $storage;
+		$id            = $this->create_subscription( [ '101' ] );
+		$this->force_status( $id, 'cancelled' );
+
+		\do_action(
+			Action::SUBSCRIPTION_FAILED->get_action_hook(),
+			$this->subscription( $id ),
+			[
+				'from_status' => 'cancelled',
+				'to_status'   => 'cancelled',
+			]
+		);
+
+		$this->assertSame( [], $this->pending() );
+	}
+
+	/** 剛開啟同步、還沒回填 postmeta 的訂閱，原本不會停用，修正後也不可增加 */
+	public function test_開啟同步但尚未回填時不增加停用(): void {
+		$this->storage = self::HPOS_ONLY;
+		$id            = $this->create_subscription( [ '101' ] );
+		$this->storage = self::HPOS_SYNC;
+
+		( new ExpireHandler( $this->subscription( $id ) ) )->schedule_single( time() );
+
+		$args = array_values( $this->pending() )[0]->get_args();
+		$this->assertSame( [], $args[0]['lc_ids'] );
 	}
 
 	/** 更新前已排程的停用（空清單、或順序不同）在恢復時要取消，且不可取消到別筆訂閱的 */

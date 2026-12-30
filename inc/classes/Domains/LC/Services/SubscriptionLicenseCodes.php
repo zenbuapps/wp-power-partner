@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace J7\PowerPartner\Domains\LC\Services;
 
 use Automattic\WooCommerce\Utilities\OrderUtil;
+use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 
 /**
  * 訂閱綁定的授權碼：讀取，以及「哪些授權碼可以停用」的唯一判斷
@@ -41,19 +42,50 @@ abstract class SubscriptionLicenseCodes {
 	}
 
 	/**
-	 * 訂閱失敗時可以停用的授權碼 id —— 停用範圍只在這裡決定
+	 * 訂閱取消或到期、排入停用時的授權碼 id
 	 *
-	 * 刻意「只減不增」：只停用修正前就會被停用（postmeta 讀得到）、而且現在仍綁定的授權碼。
-	 * HPOS 關閉同步時，在 HPOS 下建立的訂閱從來沒有真的停用過授權碼，
-	 * 直接改成停用 get_ids() 會讓這些用戶在更新後突然掉授權。
-	 * 若決定讓停用在 HPOS 完整生效，把這裡改成 return self::get_ids( $subscription ) 即可；
-	 * 改之前要先處理舊版換綁留下的重複綁定（同一個授權碼掛在兩筆訂閱上）。
+	 * 真正停用哪些由 partition_expirable() 在執行當下決定；停用規則只在這兩個方法裡。
 	 *
 	 * @param \WC_Subscription $subscription 訂閱
 	 * @return array<int, string>
 	 */
 	public static function get_expirable_ids( \WC_Subscription $subscription ): array {
-		return self::only_bound( $subscription, self::get_post_meta_ids( $subscription->get_id() ) );
+		$lc_ids = self::get_ids( $subscription );
+		if ( ! self::is_hpos() || 'yes' !== \get_option( 'woocommerce_custom_orders_table_data_sync_enabled' ) ) {
+			return $lc_ids;
+		}
+
+		// 同步開啟的站一直是讀 postmeta；剛開啟、尚未回填完的訂閱不可因此多停用
+		return array_values( array_intersect( self::get_post_meta_ids( $subscription->get_id() ), $lc_ids ) );
+	}
+
+	/**
+	 * 執行停用的當下，把排程帶的授權碼分成「停用」與「保留」
+	 *
+	 * 只看排程當時就帶著、而且現在仍綁定的授權碼——不可改讀目前綁定的完整清單：
+	 * 舊版在 HPOS 關閉同步時排入的是空清單，更新後那些排程必須維持不停用任何東西。
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @param array<mixed>     $lc_ids       排程帶的授權碼 id
+	 * @return array{expire: array<int, string>, keep: array<int, string>} keep 是逐筆的保留說明
+	 */
+	public static function partition_expirable( \WC_Subscription $subscription, array $lc_ids ): array {
+		$expire = [];
+		$keep   = [];
+		foreach ( self::only_bound( $subscription, $lc_ids ) as $lc_id ) {
+			$other_ids = LiveBinding::find_others( self::META_KEY, $lc_id, $subscription->get_id() );
+			if ( [] === $other_ids ) {
+				$expire[] = $lc_id;
+				continue;
+			}
+			$keep[] = null === $other_ids
+			? "#{$lc_id}（無法確認是否綁在其他訂閱）"
+			: "#{$lc_id}（仍綁在其他有效訂閱 #" . implode( '、#', $other_ids ) . '）';
+		}
+		return [
+			'expire' => $expire,
+			'keep'   => $keep,
+		];
 	}
 
 	/**
@@ -63,7 +95,7 @@ abstract class SubscriptionLicenseCodes {
 	 * @param array<mixed>     $lc_ids       授權碼 id
 	 * @return array<int, string>
 	 */
-	public static function only_bound( \WC_Subscription $subscription, array $lc_ids ): array {
+	private static function only_bound( \WC_Subscription $subscription, array $lc_ids ): array {
 		return array_values( array_intersect( self::normalize( $lc_ids ), self::get_ids( $subscription ) ) );
 	}
 
