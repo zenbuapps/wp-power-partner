@@ -8,6 +8,8 @@ use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 use J7\PowerPartner\Api\Fetch;
 use J7\PowerPartner\Api\FetchPowerCloud;
 use J7\PowerPartner\Domains\Email\Core\SubscriptionEmailHooks as EmailService;
+use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
+use J7\PowerPartner\Domains\Subscription\Utils\LiveBinding;
 use J7\PowerPartner\Plugin;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\ShopSubscription;
@@ -319,6 +321,9 @@ final class SiteSync {
 					);
 				}
 
+				// 一張訂單拆成多筆訂閱時，綁到商品所屬的那一筆；只影響綁定對象，不影響要不要開站
+				$owner = self::get_owner_subscription( $item, $subscription );
+
 				// 根據 host_type 判斷是否為 WPCD (舊架構) 或是 PowerCloud (新架構) 開站
 				$customer_user = \get_user_by('id', $parent_order->get_customer_id());
 				$site_sync_params = [
@@ -334,13 +339,13 @@ final class SiteSync {
 						'email'      => $parent_order->get_billing_email(),
 						'phone'      => $parent_order->get_billing_phone(),
 					],
-					'subscription_id' => $subscription->get_id(),
+					'subscription_id' => $owner->get_id(),
 				];
 
 				// 根據 host_type 選擇對應的 API
 				// powercloud 為新架構（新架構是默認Host Type)
 				if ($host_type === LinkedSites::DEFAULT_HOST_TYPE) {
-					$response_obj = self::site_sync_powercloud( (int) $product_id, $subscription, $site_sync_params);
+					$response_obj = self::site_sync_powercloud( (int) $product_id, $owner, $site_sync_params);
 				} else {
 					// wpcd 為舊架構
 					// 舊架構：使用 Fetch::site_sync
@@ -484,6 +489,26 @@ final class SiteSync {
 				self::release_lock($lock_key, $lock_value);
 			}
 		}
+	}
+
+	/**
+	 * 訂單項目所屬的訂閱
+	 *
+	 * @param \WC_Order_Item_Product $item         父訂單的項目
+	 * @param \WC_Subscription       $subscription 觸發開站的訂閱
+	 * @return \WC_Subscription 無法確定時回傳觸發開站的訂閱
+	 */
+	private static function get_owner_subscription( \WC_Order_Item_Product $item, \WC_Subscription $subscription ): \WC_Subscription {
+		$sibling_ids = LiveBinding::find_sibling_ids( $subscription );
+		if ( ! $sibling_ids ) {
+			return $subscription;
+		}
+		$owner_id = SiteOwnership::get_item_owner_id( $item, [ $subscription->get_id(), ...$sibling_ids ] );
+		if ( ! $owner_id || $owner_id === $subscription->get_id() ) {
+			return $subscription;
+		}
+		$owner = \wcs_get_subscription( $owner_id );
+		return $owner instanceof \WC_Subscription ? $owner : $subscription;
 	}
 
 	/**

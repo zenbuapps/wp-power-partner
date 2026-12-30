@@ -6,6 +6,7 @@ namespace J7\PowerPartner\Api;
 
 use J7\PowerPartner\Plugin;
 use J7\PowerPartner\Api\Fetch;
+use J7\PowerPartner\Domains\Site\Services\SiteOwnership;
 use J7\PowerPartner\Domains\Email\Core\SubscriptionEmailHooks as EmailService;
 use J7\PowerPartner\Product\SiteSync;
 use J7\PowerPartner\ShopSubscription;
@@ -246,6 +247,10 @@ final class Main
 
 				$new_site_id = $body_params['NEW_SITE_ID'] ?? null;
 				if ($subscription && $new_site_id) {
+					// 回調沒有帶訂閱或商品；一張訂單有多筆訂閱時，能確定歸屬才換成那一筆，否則維持第一筆
+					$owner_id     = count($subscriptions) > 1 ? SiteOwnership::get_site_owner_id($order, (string) $new_site_id, array_map('intval', array_keys($subscriptions))) : null;
+					$subscription = $subscriptions[ $owner_id ?? 0 ] ?? $subscription;
+
 					/**
 					 * Issue #23：把 WPCD 的站台網址落地到訂閱上。
 					 *
