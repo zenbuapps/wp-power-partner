@@ -923,4 +923,130 @@ class SiteOwnershipDisableTest extends TestCase {
 	private function bind( int $id, string $site_id ): void {
 		$this->assertTrue( ShopSubscription::change_linked_site_ids( $id, [ ...$this->sites( $id ), $site_id ] ) );
 	}
+
+	// ========== 跨功能：後台只加綁一個站（#60）、信件 ==========
+
+	/** 打後台網站列表實際使用的 API */
+	private function api( string $route, array $body ): void {
+		\wp_set_current_user( $this->factory()->user->create( [ 'role' => 'administrator' ] ) );
+		\rest_get_server();
+		$request = new \WP_REST_Request( 'POST', "/power-partner/{$route}" );
+		$request->set_header( 'Content-Type', 'application/json' );
+		$request->set_body( (string) \wp_json_encode( $body ) );
+		$this->assertSame( 200, \rest_do_request( $request )->get_data()['status'] );
+	}
+
+	private function append( int $id, string $site_id ): void {
+		$this->api(
+			'change-subscription',
+			[
+				'subscription_id' => (string) $id,
+				'site_id'         => $site_id,
+				'mode'            => 'append',
+			]
+		);
+	}
+
+	/** @dataProvider storages */
+	public function test_後台加綁_解除_改綁之後的停用( string $storage ): void {
+		$this->storage = $storage;
+		$old           = $this->create_subscription( [ self::X ], self::X );
+		$new           = $this->create_subscription( [] );
+
+		$this->append( $old, self::Y );
+		$this->assertSame( [ self::X, self::Y ], $this->sites( $old ) );
+		$this->api( 'unbind-site', [ 'site_id' => self::Y ] );
+		$this->assertSame( [ self::X ], $this->sites( $old ) );
+
+		$this->append( $old, self::Y );
+		$this->append( $new, self::Y );
+		$this->assertSame( [ [ self::X ], [ self::Y ] ], [ $this->sites( $old ), $this->sites( $new ) ] );
+
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $old ) );
+		$this->assertSame( [ 'start ' . self::X ], $this->recover( $old ) );
+		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $new ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳的站以加綁方式移到同單另一筆( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$this->append( $a, self::Y );
+		$this->append( $a, '5001' );
+
+		$this->assertSame( [], $this->cancel( $b ) );
+		$this->assertSame( [], $this->recover( $b ) );
+		$this->assertSame( [ 'stop ' . self::X, 'stop ' . self::Y, 'stop 5001' ], $this->cancel( $a ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳兩筆訂閱的信件各自正確且不重複( string $storage ): void {
+		$this->storage = $storage;
+		$hooks         = \J7\PowerPartner\Domains\Email\Core\SubscriptionEmailHooks::instance();
+		$original      = $hooks->emails;
+		$hooks->emails = array_map(
+			static fn( array $row ) => \J7\PowerPartner\Domains\Email\DTOs\Email::create(
+				[
+					'key'         => "k-{$row[0]}",
+					'enabled'     => '1',
+					'action_name' => $row[0],
+					'subject'     => $row[0],
+					'body'        => 'site_sync' === $row[0] ? '##FRONTURL## ##SITEPASSWORD##' : '##URL##',
+					'days'        => $row[1],
+					'operator'    => $row[2],
+				]
+			),
+			[ [ 'site_sync', '0', 'after' ], [ 'next_payment', '3', 'before' ], [ 'subscription_failed', '0', 'after' ], [ 'subscription_success', '0', 'after' ], [ 'end', '0', 'after' ] ]
+		);
+		$mails         = [];
+		\add_filter(
+			'pre_wp_mail',
+			static function ( $pre, $mail ) use ( &$mails ) {
+				$mails[] = $mail['subject'] . ' ' . trim( \wp_strip_all_tags( $mail['message'] ) );
+				return true;
+			},
+			20,
+			2
+		);
+		// 執行所有等待中的信件排程，回傳寄出的信
+		$run = static function () use ( &$mails ): array {
+			$mails = [];
+			foreach ( [ 'powerhouse_delay_send_email', \J7\PowerPartner\Domains\Email\Services\SubscriptionEmailScheduler::get_hook() ] as $hook ) {
+				foreach ( array_keys( \as_get_scheduled_actions( [ 'hook' => $hook, 'status' => 'pending', 'per_page' => -1 ] ) ) as $action_id ) {
+					\ActionScheduler_QueueRunner::instance()->process_action( $action_id );
+				}
+			}
+			sort( $mails );
+			return $mails;
+		};
+
+		try {
+			[ , [ $a, $b ] ]   = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+			[ $url_a, $url_b ] = array_map( static fn( $id ) => \wcs_get_subscription( $id )->get_meta( SiteSync::SITE_URL_META_KEY ), [ $a, $b ] );
+			$this->assertNotSame( $url_a, $url_b );
+			$sent = $run();
+			$this->assertCount( 4, $sent, print_r( $sent, true ) );
+			$this->assertSame( $this->sorted( [ "next_payment {$url_a}", "next_payment {$url_b}" ] ), array_slice( $sent, 0, 2 ) );
+			foreach ( [ $url_a, $url_b ] as $url ) {
+				$this->assertCount( 1, array_filter( $sent, static fn( $mail ) => str_starts_with( $mail, "site_sync {$url} " ) ) );
+			}
+
+			// 其中一筆的狀態變化只寄它自己的信
+			$this->set_status( $b, 'on-hold' );
+			$this->assertSame( [ "subscription_failed {$url_b}" ], $run() );
+			$this->set_status( $b, 'active' );
+			$this->assertSame( [ "subscription_success {$url_b}" ], $run() );
+			$this->set_status( $a, 'cancelled' );
+			$this->assertSame( [ "end {$url_a}" ], $run() );
+			$this->assertSame( [], $run() );
+		} finally {
+			$hooks->emails = $original;
+		}
+	}
+
+	/** @param array<int, string> $items */
+	private function sorted( array $items ): array {
+		sort( $items );
+		return $items;
+	}
 }

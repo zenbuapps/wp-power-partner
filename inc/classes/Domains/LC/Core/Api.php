@@ -230,7 +230,8 @@ final class Api extends ApiBase {
 			$subscription = \wcs_get_subscription($subscription_id);
 			if ($subscription) {
 				$results[] = [
-					'id'   => $subscription_id,
+					// query string 的 id 是字串；一律回傳整數，與 CloudServer 授權碼的 subscription_id 型別一致
+					'id'   => $subscription->get_id(),
 					'time' => $subscription->get_time( 'next_payment' ),
 				];
 			}
