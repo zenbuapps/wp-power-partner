@@ -87,6 +87,9 @@ final class DisableSiteScheduler extends Base {
 		/** @var array<int|string, mixed>|null $sites_to_disable 每次執行只判斷一次，避免多商品訂單重複寫備註 */
 		$sites_to_disable = null;
 
+		/** @var array<int|string, mixed> $handled_ids 這次已經停用或在備註說明過的網站 */
+		$handled_ids = $linked_site_ids;
+
 		$items = $parent_order->get_items();
 		foreach ( $items as $item ) {
 			/** @var \WC_Order_Item_Product $item */
@@ -134,35 +137,25 @@ final class DisableSiteScheduler extends Base {
 
 			// 綁定是被明確解除的：原始開站紀錄裡的網站已經不歸這筆訂閱管
 			if ( $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
-				return;
+				break;
 			}
 
 			// Fallback: 無 pp_linked_site_ids 時，從 order item meta 提取 PowerCloud websiteId（相容舊資料）
-			$website_id = null;
-			$order_item = $item->get_meta(SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY);
-
-			if (is_string($order_item) && !empty($order_item)) {
-				$responses = json_decode($order_item, true);
-				if (is_array($responses) && !empty($responses)) {
-					$first_response = $responses[0];
-					if (is_array($first_response) && isset($first_response['data']) && is_array($first_response['data']) && isset($first_response['data']['websiteId'])) {
-						$website_id = (string) $first_response['data']['websiteId'];
-					}
-				}
-			}
+			$website_id = SiteOwnership::get_recorded_site_id( $item );
 
 			if (empty($website_id)) {
 				Plugin::logger(
 					"訂閱 #{$subscription_id} 的訂單項目 #{$item->get_id()} 找不到 websiteId",
 					'error',
 					[
-						'order_item' => $order_item,
+						'order_item' => $item->get_meta( SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY ),
 						'item_id'    => $item->get_id(),
 					]
 				);
 				continue;
 			}
 
+			$handled_ids[] = $website_id;
 			if ( self::keep_if_in_use( $subscription, $website_id ) ) {
 				continue;
 			}
@@ -177,6 +170,37 @@ final class DisableSiteScheduler extends Base {
 			$subscription->save();
 			Plugin::logger($note, $success ? 'info' : 'error');
 			continue;
+		}
+
+		self::note_sibling_sites( $subscription, $parent_order, array_values( array_map( static fn( $id ): string => (string) $id, $handled_ids ) ) );
+	}
+
+	/**
+	 * 網站綁在同一張訂單已結束的訂閱、那一筆不會再處理，而且可能屬於這筆訂閱時，在備註列出來
+	 *
+	 * 例如 WPCD 兩個站都綁在 A：A 先取消時因為無法判斷而保留，之後這筆也取消，兩筆都不會再停用它們。
+	 *
+	 * @param \WC_Subscription   $subscription 訂閱
+	 * @param \WC_Order          $parent_order 父訂單
+	 * @param array<int, string> $handled_ids  已經處理過的網站 id
+	 * @return void
+	 */
+	private static function note_sibling_sites( \WC_Subscription $subscription, \WC_Order $parent_order, array $handled_ids ): void {
+		$sibling_ids = LiveBinding::find_sibling_ids( $subscription ) ?? [];
+		foreach ( array_diff( $sibling_ids, LiveBinding::filter_live( $sibling_ids ) ) as $sibling_id ) {
+			// 那一筆的停用排程還沒執行，會自己處理
+			if ( \as_has_scheduled_action( self::$hook, [ [ 'subscription_id' => $sibling_id ] ] ) ) {
+				continue;
+			}
+			$site_ids = array_filter(
+				array_diff( array_map( static fn( $id ): string => (string) $id, ShopSubscription::get_linked_site_ids( $sibling_id ) ), $handled_ids ),
+				static fn( string $id ): bool => '' !== $id
+					&& in_array( SiteOwnership::get_site_owner_id( $parent_order, $id, [ $subscription->get_id(), ...$sibling_ids ] ), [ null, $subscription->get_id() ], true )
+					&& null === SiteOwnership::get_keep_reason( $subscription, $id )
+			);
+			if ( $site_ids ) {
+				$subscription->add_order_note( '此訂閱沒有停用以下網站：' . implode( '、', $site_ids ) . "（綁在同一張訂單已結束的訂閱 #{$sibling_id}，無法判斷屬於哪一筆）。請查看 #{$sibling_id} 的備註，當時若是保留、沒有停用，請手動處理" );
+			}
 		}
 	}
 

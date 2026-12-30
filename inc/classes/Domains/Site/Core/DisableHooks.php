@@ -142,25 +142,14 @@ final class DisableHooks {
 			}
 
 			// Fallback: 無 pp_linked_site_ids 時，從 order item meta 提取 PowerCloud websiteId（相容舊資料）
-			$website_id = null;
-			$order_item = $item->get_meta(SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY);
-
-			if (is_string($order_item) && !empty($order_item)) {
-				$responses = json_decode($order_item, true);
-				if (\is_array($responses) && !empty($responses)) {
-					$first_response = \reset($responses);
-					if (is_array($first_response) && isset($first_response['data']) && is_array($first_response['data']) && isset($first_response['data']['websiteId'])) {
-						$website_id = (string) $first_response['data']['websiteId'];
-					}
-				}
-			}
+			$website_id = SiteOwnership::get_recorded_site_id( $item );
 
 			if (empty($website_id)) {
 				Plugin::logger(
 					"訂閱 #{$subscription_id} 的訂單項目 #{$item->get_id()} 找不到 websiteId",
 					'error',
 					[
-						'order_item' => $order_item,
+						'order_item' => $item->get_meta( SiteSync::CREATE_SITE_RESPONSES_ITEM_META_KEY ),
 						'item_id'    => $item->get_id(),
 					]
 				);
