@@ -6,13 +6,20 @@ import {
 	SettingOutlined,
 	StopOutlined,
 } from '@ant-design/icons'
-import { Button, Dropdown, Modal, Popconfirm, Tooltip } from 'antd'
+import { Button, Dropdown, Modal, Tooltip } from 'antd'
 import type { MenuProps } from 'antd'
 import { Link } from 'react-router'
+import { ConfirmWithTooltip } from '@/components/ConfirmWithTooltip'
+import {
+	StopSiteDescription,
+	TSiteSubscription,
+} from '@/components/SiteSubscription'
 import type { IWebsite } from './types'
 
 interface WebsiteActionButtonsProps {
 	record: IWebsite
+	siteSubscription?: TSiteSubscription
+	isSubscriptionReady: boolean
 	onStart: (id: string) => void
 	onStop: (id: string) => void
 	onDelete: (id: string) => void
@@ -44,6 +51,8 @@ const getDomain = (website: IWebsite): string => {
 
 const WebsiteActionButtons = ({
 	record,
+	siteSubscription,
+	isSubscriptionReady,
 	onStart,
 	onStop,
 	onDelete,
@@ -135,37 +144,42 @@ const WebsiteActionButtons = ({
 			</Link>
 
 			{isRunning && (
-				<Popconfirm
+				<ConfirmWithTooltip
 					title="確認停止站台"
-					description={`確定要停止站台 ${domain} 嗎？`}
+					description={
+						<StopSiteDescription
+							domain={domain}
+							customer={record.adminEmail}
+							site={siteSubscription}
+							isReady={isSubscriptionReady}
+						/>
+					}
 					onConfirm={() => onStop(record.id)}
 					okText="確認停止"
 					cancelText="取消"
 					okButtonProps={{ danger: true }}
+					tooltip={{ title: '停止站台' }}
 				>
-					<Tooltip title="停止站台">
-						<Button
-							icon={<StopOutlined />}
-							size="small"
-							type="text"
-							danger
-						/>
-					</Tooltip>
-				</Popconfirm>
+					<Button
+						icon={<StopOutlined />}
+						size="small"
+						type="text"
+						danger
+					/>
+				</ConfirmWithTooltip>
 			)}
 
 			{isStopped && (
-				<Popconfirm
+				<ConfirmWithTooltip
 					title="確認啟動站台"
 					description={`確定要啟動站台 ${domain} 嗎？`}
 					onConfirm={() => onStart(record.id)}
 					okText="確認啟動"
 					cancelText="取消"
+					tooltip={{ title: '啟動站台' }}
 				>
-					<Tooltip title="啟動站台">
-						<Button icon={<PlayCircleOutlined />} size="small" type="text" />
-					</Tooltip>
-				</Popconfirm>
+					<Button icon={<PlayCircleOutlined />} size="small" type="text" />
+				</ConfirmWithTooltip>
 			)}
 
 			<Dropdown

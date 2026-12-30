@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/no-empty-function */
 
-import { Tooltip, Popconfirm } from 'antd'
 import {
 	CloseCircleOutlined,
 	LoadingOutlined,
@@ -11,6 +10,11 @@ import { cloudAxios } from '@/api'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { NotificationInstance } from 'antd/es/notification/interface'
 import { partner_id, currentUserId } from '@/utils'
+import { ConfirmWithTooltip } from '@/components/ConfirmWithTooltip'
+import {
+	StopSiteDescription,
+	TSiteSubscription,
+} from '@/components/SiteSubscription'
 
 type TToggleSiteParams = {
 	site_id: string
@@ -20,6 +24,9 @@ type TToggleSiteParams = {
 
 type TToggleSslButtonProps = {
 	record: DataType
+	siteSubscription?: TSiteSubscription
+	isSubscriptionReady: boolean
+	customer?: string
 	notificationApi: NotificationInstance
 	containerRef: React.RefObject<HTMLDivElement>
 }
@@ -28,6 +35,9 @@ const getSiteActionText = (isEnabled: boolean) => (isEnabled ? '啟用' : '禁�
 
 const ToggleSiteButton = ({
 	record: rowRecord,
+	siteSubscription,
+	isSubscriptionReady,
+	customer,
 	notificationApi: api,
 	containerRef,
 }: TToggleSslButtonProps) => {
@@ -88,30 +98,40 @@ const ToggleSiteButton = ({
 	}
 
 	return (
-		<Popconfirm
+		<ConfirmWithTooltip
 			title={`目前網站狀態為已${getSiteActionText(
 				isEnabled,
 			)}，點擊後將${getSiteActionText(!isEnabled)} 網站`}
-			description="你確認要執行這個操作嗎?"
+			description={
+				isEnabled ? (
+					<StopSiteDescription
+						domain={rowRecord?.wpapp_domain}
+						customer={customer}
+						site={siteSubscription}
+						isReady={isSubscriptionReady}
+					/>
+				) : (
+					'你確認要執行這個操作嗎?'
+				)
+			}
 			onConfirm={handleToggleSite(rowRecord)}
 			okText="確認"
 			cancelText="取消"
 			getPopupContainer={() => containerRef.current as HTMLElement}
-		>
-			<Tooltip
-				placement="bottom"
-				title={`目前網站狀態為${getSiteActionText(
+			tooltip={{
+				placement: 'bottom',
+				title: `目前網站狀態為${getSiteActionText(
 					isEnabled,
-				)}，點擊後將${getSiteActionText(!isEnabled)} 網站`}
-				getPopupContainer={() => containerRef.current as HTMLElement}
-			>
-				{isEnabled ? (
-					<SyncOutlined spin className="text-primary" />
-				) : (
-					<CloseCircleOutlined className="text-gray-400" />
-				)}
-			</Tooltip>
-		</Popconfirm>
+				)}，點擊後將${getSiteActionText(!isEnabled)} 網站`,
+				getPopupContainer: () => containerRef.current as HTMLElement,
+			}}
+		>
+			{isEnabled ? (
+				<SyncOutlined spin className="text-primary" />
+			) : (
+				<CloseCircleOutlined className="text-gray-400" />
+			)}
+		</ConfirmWithTooltip>
 	)
 }
 

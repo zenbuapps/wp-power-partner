@@ -13,6 +13,7 @@ use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Api\PowerCloudApiKey;
 use J7\PowerPartner\Domains\LC\Services\ExpireHandler;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
+use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
 use J7\PowerPartner\Product\DataTabs\LinkedLC;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
@@ -31,6 +32,9 @@ class SiteOwnershipDisableTest extends TestCase {
 
 	/** @var string 目前模擬的訂單儲存方式 */
 	private string $storage = 'legacy';
+
+	/** @var array<int|string, bool> 網站 id => 主機端是否已停用 */
+	private array $closed = [];
 
 	/** @var array<int, string> 送往雲端的請求，例如 "stop X"、"expire 101" */
 	private array $requests = [];
@@ -84,14 +88,29 @@ class SiteOwnershipDisableTest extends TestCase {
 		$data   = [];
 		if ( preg_match( '#/wordpress/([^/]+)/(stop|start)#', $url, $matches ) ) {
 			$this->requests[] = "{$matches[2]} {$matches[1]}";
+			$this->closed[ $matches[1] ] = 'stop' === $matches[2];
+			$data                        = [ 'requestId' => 'job' ];
+		} elseif ( preg_match( '#/websites/([^/]+)$#', $url, $matches ) ) {
+			$data = [ 'status' => empty( $this->closed[ $matches[1] ] ) ? 'running' : 'stopped' ];
+		} elseif ( str_contains( $url, '/apps?' ) ) {
+			$data = [
+				'status' => 200,
+				'data'   => [ 'list' => array_map( static fn( $id ): array => [ 'ID' => $id ], array_keys( array_filter( $this->closed ) ) ) ],
+			];
 		} elseif ( str_ends_with( $url, '/wordpress' ) ) {
 			$status = 201;
-			$data   = [ 'websiteId' => [ self::X, self::Y ][ $this->opened ] ?? "extra-{$this->opened}" ];
+			$data   = [ 'websiteId' => [ self::X, self::Y ][ $this->opened ] ?? sprintf( 'eeeeeeee-0000-4000-8000-%012d', $this->opened ) ];
 			++$this->opened;
 		} elseif ( str_contains( $url, '/disable-site' ) ) {
 			$this->requests[] = 'stop ' . $body['site_id'];
+			$data             = [ 'status' => 200 ];
+
+			$this->closed[ $body['site_id'] ] = true;
 		} elseif ( str_contains( $url, '/enable-site' ) ) {
 			$this->requests[] = 'start ' . $body['site_id'];
+			$data             = [ 'status' => 200 ];
+
+			$this->closed[ $body['site_id'] ] = false;
 		} elseif ( preg_match( '#/license-codes/(expire|recover)#', $url, $matches ) ) {
 			$this->requests[] = "{$matches[1]} " . implode( ',', $body['ids'] );
 		} elseif ( str_ends_with( $url, '/license-codes' ) ) {
@@ -471,6 +490,9 @@ class SiteOwnershipDisableTest extends TestCase {
 
 		foreach ( [ 'on-hold', 'active', 'pending-cancel' ] as $status ) {
 			$this->set_status( $b, $status );
+			// 停用成功過就不會再停（issue #62），每種狀態都當成新的一輪
+			SiteDisabler::cancel( \wcs_get_subscription( $a ) );
+			$this->closed   = [];
 			$this->requests = [];
 			DisableSiteScheduler::action_callback( [ 'subscription_id' => $a ] );
 			$this->assertNotContains( 'stop ' . self::Y, $this->requests, $status );
@@ -701,8 +723,10 @@ class SiteOwnershipDisableTest extends TestCase {
 		$this->storage = $storage;
 		\add_filter( 'woocommerce_can_subscription_be_updated_to_pending-cancel', '__return_true' );
 		\add_filter( 'woocommerce_can_subscription_be_updated_to_on-hold', '__return_true' );
-		foreach ( [ 'pending-cancel', 'on-hold' ] as $status ) {
-			$id = $this->create_subscription( [ self::X ] );
+		// 兩輪各用一個網站：前一輪的停用還沒確認結果，同一個網站會等它
+		foreach ( [ 'pending-cancel' => self::X, 'on-hold' => self::Y ] as $status => $site_id ) {
+			$this->closed = [];
+			$id           = $this->create_subscription( [ $site_id ] );
 			$this->set_status( $id, 'cancelled' );
 			$subscription = \wcs_get_subscription( $id );
 			$subscription->update_dates( [ 'end' => gmdate( 'Y-m-d H:i:s', time() + 20 * DAY_IN_SECONDS ) ] );
@@ -713,7 +737,7 @@ class SiteOwnershipDisableTest extends TestCase {
 			$this->assertStringContainsString( '未停用網站：訂閱目前不是已取消或已過期', $this->notes( $id ) );
 
 			// 之後真的結束時會重新排程，不會漏停
-			$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $id ), $status );
+			$this->assertSame( [ 'stop ' . $site_id ], $this->cancel( $id ), $status );
 		}
 	}
 
@@ -860,10 +884,10 @@ class SiteOwnershipDisableTest extends TestCase {
 	public function test_混合結帳的訂閱加綁別處的站後照常停用( string $storage ): void {
 		$this->storage       = $storage;
 		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
-		$this->bind( $a, 'manual-uuid' );
+		$this->bind( $a, 'dddddddd-0000-4000-8000-000000000004' );
 		$this->bind( $a, '5001' );
 
-		$this->assertSame( [ 'stop ' . self::X, 'stop manual-uuid', 'stop 5001' ], $this->cancel( $a ) );
+		$this->assertSame( [ 'stop ' . self::X, 'stop dddddddd-0000-4000-8000-000000000004', 'stop 5001' ], $this->cancel( $a ) );
 		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $b ) );
 	}
 
@@ -875,10 +899,10 @@ class SiteOwnershipDisableTest extends TestCase {
 			$item->delete_meta_data( SiteSync::SITE_SYNC_DONE_META_KEY );
 			$item->save();
 		}
-		$this->bind( $a, 'unknown-uuid' );
+		$this->bind( $a, 'cccccccc-0000-4000-8000-000000000003' );
 
 		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
-		$this->assertStringContainsString( '保留網站，未停用：unknown-uuid（', $this->notes( $a ) );
+		$this->assertStringContainsString( '保留網站，未停用：cccccccc-0000-4000-8000-000000000003（', $this->notes( $a ) );
 	}
 
 	/** @dataProvider storages */
@@ -1025,5 +1049,25 @@ class SiteOwnershipDisableTest extends TestCase {
 	private function sorted( array $items ): array {
 		sort( $items );
 		return $items;
+	}
+
+	/** @dataProvider storages */
+	public function test_一筆訂閱多個商品_新舊架構混合時每站只送一次( string $storage ): void {
+		$this->storage = $storage;
+		$sites         = [ self::X, '5001' ];
+		$id            = $this->create_subscription( $sites );
+		$order         = \wcs_get_subscription( $id )->get_parent();
+		foreach ( [ 'wpcd', 'powercloud' ] as $host_type ) {
+			$product_id = $this->create_subscription_product();
+			\wp_set_object_terms( $product_id, 'subscription', 'product_type' );
+			\update_post_meta( $product_id, LinkedSites::HOST_TYPE_FIELD_NAME, $host_type );
+			$order->add_product( \wc_get_product( $product_id ) );
+		}
+		$order->save();
+
+		$this->cancel( $id );
+		$this->assertEqualsCanonicalizing( [ 'stop ' . self::X, 'stop 5001' ], $this->requests );
+		$this->recover( $id );
+		$this->assertEqualsCanonicalizing( [ 'start ' . self::X, 'start 5001' ], $this->requests );
 	}
 }

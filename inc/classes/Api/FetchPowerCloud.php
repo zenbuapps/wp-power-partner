@@ -270,7 +270,7 @@ abstract class FetchPowerCloud
 	 * @param string               $website_id 網站 ID
 	 * @param string               $action     start / stop / domain
 	 * @param array<string, mixed> $body       請求內容
-	 * @return array{ok: bool, status: int, message: string, request_id?: string} status 0 代表沒有收到回應；request_id 只有排進佇列的操作才有
+	 * @return array{ok: bool, status: int, message: string, request_id?: string, unknown?: bool} status 0 代表沒有收到回應，unknown 代表請求可能已送達；request_id 只有排進佇列的操作才有
 	 */
 	public static function patch_website(string $user_id, string $website_id, string $action, array $body = []): array
 	{
@@ -303,6 +303,7 @@ abstract class FetchPowerCloud
 				'ok'      => false,
 				'status'  => 0,
 				'message' => '',
+				'unknown' => !Fetch::is_not_sent($response),
 			];
 		}
 
@@ -388,6 +389,43 @@ abstract class FetchPowerCloud
 			'records'    => [ 'a' => $ips ],
 			'expectedIp' => is_string($expected_ip) && false !== filter_var($expected_ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) ? $expected_ip : null,
 			'available'  => is_bool($available) ? $available : null,
+		];
+	}
+
+	/**
+	 * 取得單一網站的目前狀態
+	 *
+	 * 完整回應帶站台憑證，只取判斷停用結果需要的欄位，也不寫進 log。
+	 *
+	 * @param string $user_id    當前用戶 ID
+	 * @param string $website_id 網站 ID
+	 * @return array{status: string, action: string, request_id: string, error: string, suspended: bool}|null 查不到時為 null；action 是進行中的操作，沒有時為空字串
+	 */
+	public static function fetch_website_state( string $user_id, string $website_id ): ?array
+	{
+		$response = \wp_remote_get(
+			Bootstrap::instance()->powercloud_api . '/websites/' . rawurlencode($website_id),
+			[
+				'headers' => [ 'X-API-Key' => (string) self::get_powercloud_api_key($user_id) ],
+				'timeout' => 60,
+			]
+		);
+
+		$code = \is_wp_error($response) ? 0 : (int) \wp_remote_retrieve_response_code($response);
+		$site = 200 === $code ? json_decode((string) \wp_remote_retrieve_body($response), true) : null;
+		if (!is_array($site) || !is_string($site['status'] ?? null)) {
+			Plugin::logger('fetch_website_state 查不到網站狀態', 'error', [ 'websiteId' => $website_id, 'response_code' => $code ]);
+			return null;
+		}
+
+		$text = static fn( string $key ): string => is_string($site[ $key ] ?? null) ? \wp_strip_all_tags($site[ $key ]) : '';
+		return [
+			'status'     => $site['status'],
+			'action'     => $text('pendingAction'),
+			'request_id' => $text('pendingRequestId'),
+			'error'      => $text('lastActionError'),
+			// 試用到期未付款而停用
+			'suspended'  => !empty($site['suspendedAt']),
 		];
 	}
 

@@ -30,6 +30,7 @@ use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Api\Main;
 use J7\PowerPartner\Domains\Site\Core\DisableHooks;
 use J7\PowerPartner\Domains\Site\Services\DisableSiteScheduler;
+use J7\PowerPartner\Domains\Site\Services\SiteState;
 use J7\PowerPartner\Product\DataTabs\LinkedSites;
 use J7\PowerPartner\Product\SiteSync;
 
@@ -87,6 +88,19 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	private function mock_http( int|\WP_Error $status_or_error, string $body = '{}' ): void {
 		$this->http_mock = function ( $pre, $args, $url ) use ( $status_or_error, $body ) {
+			// 查詢網站目前狀態：都停著
+			$state = str_contains( $url, '/websites/' ) ? '{"status":"stopped"}' : ( str_contains( $url, '/apps?' ) ? '{"status":200,"data":{"list":[{"ID":1376977}]}}' : null );
+			if ( $state ) {
+				return [
+					'headers'  => [],
+					'body'     => $state,
+					'response' => [
+						'code'    => 200,
+						'message' => '',
+					],
+					'cookies'  => [],
+				];
+			}
 			$this->last_request = [
 				'url'  => $url,
 				'args' => $args,
@@ -117,7 +131,7 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	private function create_subscription_with_site(
 		string $host_type = 'powercloud',
-		string $linked_site_id = 'ws-001'
+		string $linked_site_id = 'aaaaaaaa-0000-4000-8000-000000000001'
 	): \WC_Subscription {
 		$customer_id = $this->factory()->user->create( [ 'role' => 'customer' ] );
 
@@ -159,6 +173,19 @@ class DisableHooksSchedulingTest extends TestCase {
 		$subscription->save();
 
 		return $subscription;
+	}
+
+	/** 記錄網站是因為這次訂閱結束而停用的 */
+	private function mark_stopped( \WC_Subscription $subscription, string $site_id ): void {
+		SiteState::save(
+			$subscription,
+			$site_id,
+			[
+				...SiteState::NEW_STATE,
+				'step'    => SiteState::STEP_DONE,
+				'is_ours' => true,
+			]
+		);
 	}
 
 	/**
@@ -217,7 +244,7 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	public function test_schedule_disable_site_creates_schedule_after_n_days(): void {
 		$this->skip_if_no_subscriptions();
-		$subscription    = $this->create_subscription_with_site( 'powercloud', 'ws-001' );
+		$subscription    = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000001' );
 		$subscription_id = $subscription->get_id();
 
 		$before = time();
@@ -280,7 +307,7 @@ class DisableHooksSchedulingTest extends TestCase {
 		// 改設定為 3 天
 		$this->set_power_partner_settings( [ 'power_partner_disable_site_after_n_days' => 3 ] );
 
-		$subscription    = $this->create_subscription_with_site( 'powercloud', 'ws-002' );
+		$subscription    = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000002' );
 		$subscription_id = $subscription->get_id();
 
 		$before = time();
@@ -334,7 +361,7 @@ class DisableHooksSchedulingTest extends TestCase {
 		// 清除設定，模擬缺失狀態
 		\delete_option( 'power_partner_settings' );
 
-		$subscription    = $this->create_subscription_with_site( 'powercloud', 'ws-003' );
+		$subscription    = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000003' );
 		$subscription_id = $subscription->get_id();
 
 		$before = time();
@@ -385,7 +412,7 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	public function test_schedule_disable_site_does_not_stack_duplicate_schedules(): void {
 		$this->skip_if_no_subscriptions();
-		$subscription    = $this->create_subscription_with_site( 'powercloud', 'ws-004' );
+		$subscription    = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000004' );
 		$subscription_id = $subscription->get_id();
 
 		// 第一次失敗
@@ -408,7 +435,7 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	public function test_cancel_disable_site_schedule_removes_pending_schedule(): void {
 		$this->skip_if_no_subscriptions();
-		$subscription    = $this->create_subscription_with_site( 'powercloud', 'ws-005' );
+		$subscription    = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000005' );
 		$subscription_id = $subscription->get_id();
 
 		// 先建立排程
@@ -459,14 +486,15 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	public function test_restart_calls_powercloud_enable_for_powercloud_site(): void {
 		$this->skip_if_no_subscriptions();
-		$subscription = $this->create_subscription_with_site( 'powercloud', 'ws-100' );
+		$subscription = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000100' );
+		$this->mark_stopped( $subscription, 'aaaaaaaa-0000-4000-8000-000000000100' );
 		$this->mock_http( 200 );
 
 		( new DisableHooks() )->restart_all_stopped_sites_scheduler( $subscription, [] );
 
 		$this->assertNotNull( $this->last_request, '應有發出 HTTP 請求' );
 		$this->assertStringContainsString(
-			'/wordpress/ws-100/start',
+			'/wordpress/aaaaaaaa-0000-4000-8000-000000000100/start',
 			$this->last_request['url'],
 			'PowerCloud 站恢復時應打 /start endpoint'
 		);
@@ -483,6 +511,7 @@ class DisableHooksSchedulingTest extends TestCase {
 		$this->skip_if_no_subscriptions();
 		// host_type 為空、site_id 為數字 → 推斷為 WPCD
 		$subscription = $this->create_subscription_with_site( '', '1376977' );
+		$this->mark_stopped( $subscription, '1376977' );
 		$this->mock_http( 200 );
 
 		( new DisableHooks() )->restart_all_stopped_sites_scheduler( $subscription, [] );
@@ -509,7 +538,8 @@ class DisableHooksSchedulingTest extends TestCase {
 	 */
 	public function test_restart_writes_failure_note_when_enable_fails(): void {
 		$this->skip_if_no_subscriptions();
-		$subscription    = $this->create_subscription_with_site( 'powercloud', 'ws-200' );
+		$subscription    = $this->create_subscription_with_site( 'powercloud', 'aaaaaaaa-0000-4000-8000-000000000200' );
+		$this->mark_stopped( $subscription, 'aaaaaaaa-0000-4000-8000-000000000200' );
 		$subscription_id = $subscription->get_id();
 
 		$this->mock_http( 500, '{"message":"Internal Server Error"}' );
@@ -522,8 +552,8 @@ class DisableHooksSchedulingTest extends TestCase {
 			'啟用失敗時應寫入「重新啟用網站失敗」備註，實際備註：' . print_r( $notes, true ) // phpcs:ignore
 		);
 		$this->assertNotEmpty(
-			preg_grep( '/ws-200/', $notes ),
-			'失敗備註應包含 websiteId ws-200，實際備註：' . print_r( $notes, true ) // phpcs:ignore
+			preg_grep( '/aaaaaaaa-0000-4000-8000-000000000200/', $notes ),
+			'失敗備註應包含 websiteId aaaaaaaa-0000-4000-8000-000000000200，實際備註：' . print_r( $notes, true ) // phpcs:ignore
 		);
 	}
 
@@ -565,7 +595,7 @@ class DisableHooksSchedulingTest extends TestCase {
 					'status'  => 200,
 					'message' => 'success',
 					'data'    => [
-						'websiteId' => 'ws-300',
+						'websiteId' => 'aaaaaaaa-0000-4000-8000-000000000300',
 					],
 				],
 			]
@@ -585,6 +615,7 @@ class DisableHooksSchedulingTest extends TestCase {
 		$this->assertInstanceOf( \WC_Subscription::class, $subscription );
 		// 不設定 pp_linked_site_ids，模擬舊資料
 		$subscription->save();
+		$this->mark_stopped( $subscription, 'aaaaaaaa-0000-4000-8000-000000000300' );
 
 		$this->mock_http( 200 );
 
@@ -592,9 +623,9 @@ class DisableHooksSchedulingTest extends TestCase {
 
 		$this->assertNotNull( $this->last_request, '應有發出 HTTP 請求' );
 		$this->assertStringContainsString(
-			'/wordpress/ws-300/start',
+			'/wordpress/aaaaaaaa-0000-4000-8000-000000000300/start',
 			$this->last_request['url'],
-			'舊資料 fallback 時應從 order item meta 取 websiteId ws-300，並打 /start endpoint'
+			'舊資料 fallback 時應從 order item meta 取 websiteId aaaaaaaa-0000-4000-8000-000000000300，並打 /start endpoint'
 		);
 	}
 }

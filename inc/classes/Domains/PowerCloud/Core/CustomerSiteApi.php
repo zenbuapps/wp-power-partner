@@ -6,6 +6,7 @@ namespace J7\PowerPartner\Domains\PowerCloud\Core;
 
 use J7\PowerPartner\Api\FetchPowerCloud;
 use J7\PowerPartner\Domains\PowerCloud\Services\CustomerSites;
+use J7\PowerPartner\Domains\Site\Services\SiteDisabler;
 use J7\PowerPartner\Plugin;
 
 /**
@@ -198,6 +199,9 @@ final class CustomerSiteApi {
 
 		$result = FetchPowerCloud::patch_website( (string) \get_current_user_id(), $site_id, $action, $body );
 		if ( $result['ok'] ) {
+			if ( in_array( $action, [ 'start', 'stop' ], true ) ) {
+				SiteDisabler::on_manual_toggle( $site_id );
+			}
 			$data = [ 'success' => true ];
 			if ( 'domain' === $action ) {
 				$data['request_id'] = $result['request_id'] ?? '';

@@ -105,6 +105,8 @@ final class Plugin
 		// 啟用後立刻排一次新架構計費推送：接收端首次收到推送才建立身分綁定，
 		// 等到隔日 05:00 會留下最長 24 小時的搶綁窗口
 		Domains\Billing\Core\DailyBillingCron::instance()->maybe_schedule_bootstrap_push();
+		// 外掛停用期間到期的網站確認與重試會遺失，重新啟用後補排
+		Domains\Site\Services\SiteRecovery::schedule();
 
 		\add_option(
 			'power_partner_settings',

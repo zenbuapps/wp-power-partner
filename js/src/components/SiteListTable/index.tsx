@@ -20,6 +20,11 @@ import {
 	ChangeCustomerButton,
 	useChangeCustomer,
 } from '@/components/SiteListTable/ChangeCustomerButton'
+import {
+	getWpcdOpenState,
+	SiteSubscriptionFlag,
+	useSiteSubscriptions,
+} from '@/components/SiteSubscription'
 import { UseQueryResult } from '@tanstack/react-query'
 import { siteUrl } from '@/utils'
 
@@ -56,6 +61,13 @@ const SiteListTableComponent: FC<{
 		api,
 		containerRef,
 	})
+	// 只有後台顯示訂閱狀態，端點也只給管理員
+	const { siteSubscriptions, isReady: isSubscriptionReady } =
+		useSiteSubscriptions(
+			(tableProps.dataSource ?? []).map((site) => String(site.ID)),
+			isAdmin
+		)
+
 	const columns: TableProps<DataType>['columns'] = [
 		{
 			title: '網站名稱',
@@ -81,6 +93,12 @@ const SiteListTableComponent: FC<{
 							{value}
 						</a>
 					</p>
+					{isAdmin && (
+						<SiteSubscriptionFlag
+							site={siteSubscriptions[String(record?.ID)]}
+							openState={getWpcdOpenState(record?.wpapp_site_status)}
+						/>
+					)}
 					{/* {record?.wpapp_site_status === 'off' ? (
             <Tag
               icon={<CloseCircleOutlined />}
@@ -116,7 +134,11 @@ const SiteListTableComponent: FC<{
 			title: '創建日期',
 			dataIndex: 'post_date',
 			render: (_: string, record) => {
-				const subscription_ids = record?.subscription_ids || []
+				const subscription_ids = record?.subscription_ids?.length
+					? record.subscription_ids
+					: (siteSubscriptions[String(record?.ID)]?.subscriptions ?? []).map(
+							({ id }) => String(id)
+						)
 				const subscription_ids_node = subscription_ids.map((id) => (
 					<a
 						key={id}
@@ -181,6 +203,13 @@ const SiteListTableComponent: FC<{
 						{isAdmin && (
 							<ToggleSiteButton
 								record={record}
+								siteSubscription={siteSubscriptions[String(record?.ID)]}
+								isSubscriptionReady={isSubscriptionReady}
+								customer={
+									customerResult.data?.data?.find(
+										({ id }) => id === record.customer_id
+									)?.display_name
+								}
 								notificationApi={api}
 								containerRef={containerRef}
 							/>
