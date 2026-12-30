@@ -355,8 +355,6 @@ class SiteOwnershipDisableTest extends TestCase {
 		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
 		$this->assertStringContainsString( '保留網站，未停用：' . self::Y . "（屬於同一張訂單的其他有效訂閱 #{$b}）", $this->notes( $a ) );
 
-		$this->record( $items[1], [ $responses[1] ] );
-
 		// 另一筆也結束後，原本保留的站照常停用；恢復它時只啟用自己的站
 		$this->assertContains( 'stop ' . self::Y, $this->cancel( $b ) );
 		$this->assertSame( [ 'start ' . self::Y ], $this->recover( $b ) );
@@ -385,6 +383,30 @@ class SiteOwnershipDisableTest extends TestCase {
 		$this->assertSame( [], $this->cancel( $holder ) );
 		$this->assertStringContainsString( "保留網站，未停用：5001（同一張訂單還有其他有效訂閱 #{$other}，無法判斷網站屬於哪一筆", $this->notes( $holder ) );
 		$this->assertStringContainsString( '保留網站，未停用：5002（', $this->notes( $holder ) );
+
+		// 之後另一筆也結束：兩站都不會自動停，另一筆的備註也要寫明
+		$this->assertSame( [], $this->cancel( $other ) );
+		$this->assertStringContainsString( "此訂閱沒有停用以下網站：5001、5002（綁在同一張訂單已結束的訂閱 #{$holder}", $this->notes( $other ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳_WPCD_綁著網站的那筆會自己處理時不寫多餘的備註( string $storage ): void {
+		$this->storage             = $storage;
+		[ $order, [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'wpcd' ), $this->create_product( 'year', 'wpcd' ) ] );
+		$this->wpcd_callback( $order, '5001' );
+		$this->wpcd_callback( $order, '5002' );
+		[ $holder, $other ] = $this->sites( $a ) ? [ $a, $b ] : [ $b, $a ];
+
+		// 綁著網站的那筆還在付費
+		$this->assertSame( [], $this->cancel( $other ) );
+		$this->assertStringNotContainsString( '5001', $this->notes( $other ) );
+
+		// 綁著網站的那筆已取消、停用排程還沒執行
+		$this->set_status( $holder, 'cancelled' );
+		$this->requests = [];
+		DisableSiteScheduler::action_callback( [ 'subscription_id' => $other ] );
+		$this->assertStringNotContainsString( '5001', $this->notes( $other ) );
+		$this->assertSame( [ 'stop 5001', 'stop 5002' ], $this->run_schedules( $holder ) );
 	}
 
 	/** @dataProvider storages */
@@ -501,6 +523,178 @@ class SiteOwnershipDisableTest extends TestCase {
 
 		$this->assertSame( [], $this->cancel( $old ) );
 		$this->assertStringContainsString( "其他有效訂閱 #{$new}", $this->notes( $old ) );
+	}
+
+	// ========== 切換方案（走 WCS 真正的切換結帳） ==========
+
+	/**
+	 * @param int $id          訂閱
+	 * @param int $from        要換掉的商品
+	 * @param int $to          換成的商品
+	 * @return \WC_Order 切換訂單
+	 */
+	private function switch_plan( int $id, int $from, int $to ): \WC_Order {
+		\update_option( 'woocommerce_subscriptions_allow_switching', 'variable_grouped' );
+		\wp_set_current_user( $this->customer_id );
+		\WC()->cart->empty_cart();
+		$item_id = 0;
+		foreach ( \wcs_get_subscription( $id )->get_items() as $item ) {
+			$item_id = $item->get_product_id() === $from ? $item->get_id() : $item_id;
+		}
+		$_GET = [
+			'switch-subscription' => (string) $id,
+			'item'                => (string) $item_id,
+			'_wcsnonce'           => \wp_create_nonce( 'wcs_switch_request' ),
+		];
+		$this->assertTrue( \apply_filters( 'woocommerce_add_to_cart_validation', true, $to, 1 ), (string) \wp_json_encode( \wc_get_notices() ) );
+		$this->assertNotFalse( \WC()->cart->add_to_cart( $to ) );
+		$_GET = [];
+		\WC()->cart->calculate_totals();
+		$this->assertNotFalse( \WC_Subscriptions_Switcher::cart_contains_switches( 'any' ) );
+
+		$data     = [
+			'billing_first_name' => 'Test',
+			'billing_last_name'  => 'Customer',
+			'billing_email'      => 'customer@example.com',
+			'payment_method'     => '',
+			'terms'              => 1,
+		];
+		$order_id = \WC()->checkout()->create_order( $data );
+		$this->assertIsInt( $order_id );
+		$order = \wc_get_order( $order_id );
+		\do_action( 'woocommerce_checkout_order_processed', $order_id, $data, $order );
+		\wc_get_order( $order_id )->payment_complete();
+		$this->assertTrue( \wcs_order_contains_switch( \wc_get_order( $order_id ) ) );
+		return \wc_get_order( $order_id );
+	}
+
+	/** @param array<int, int> $product_ids 可以互相切換的方案 */
+	private function group( array $product_ids ): void {
+		$group = new \WC_Product_Grouped();
+		$group->set_name( '方案' );
+		$group->set_children( $product_ids );
+		$group->save();
+		\wp_cache_flush();
+	}
+
+	/** @return array<int, int> 訂閱目前的商品 */
+	private function products( int $id ): array {
+		return array_values( array_map( static fn( $item ) => $item->get_product_id(), \wcs_get_subscription( $id )->get_items() ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_切換方案_兩筆都切換過時不停另一筆的網站( string $storage ): void {
+		$this->storage = $storage;
+		$p             = [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ), $this->create_product( 'week', 'powercloud' ) ];
+		$this->group( $p );
+		[ , [ $a, $b ] ] = $this->checkout( [ $p[0], $p[1] ] );
+		$this->bind_all_to( $a, $b, [ self::X, self::Y ] );
+
+		$this->switch_plan( $b, $p[1], $p[2] );
+		$this->switch_plan( $a, $p[0], $p[1] );
+		$this->assertSame( [ [ $p[1] ], [ $p[2] ] ], [ $this->products( $a ), $this->products( $b ) ] );
+		$this->assertSame( 2, $this->opened, '切換方案不會再開站' );
+
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->assertStringContainsString( '保留網站，未停用：' . self::Y . "（屬於同一張訂單的其他有效訂閱 #{$b}）", $this->notes( $a ) );
+		$this->assertContains( 'stop ' . self::Y, $this->cancel( $b ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_切換方案_只有一筆切換過或沒有前後對應紀錄( string $storage ): void {
+		$this->storage = $storage;
+		$p             = [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ), $this->create_product( 'week', 'powercloud' ) ];
+		$this->group( $p );
+		[ , [ $a, $b ] ] = $this->checkout( [ $p[0], $p[1] ] );
+		$this->bind_all_to( $a, $b, [ self::X, self::Y ] );
+		$this->switch_plan( $a, $p[0], $p[2] );
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->recover( $a );
+
+		// 只留下「已切換」的項目、沒有指向新項目的紀錄：兩筆都有過 p1，無法判斷就保留
+		$item = current( \wcs_get_subscription( $b )->get_items() );
+		\wcs_update_order_item_type( $item->get_id(), 'line_item_switched', $b );
+		\wcs_get_subscription( $b )->add_product( \wc_get_product( $p[2] ) );
+		\wcs_get_subscription( $a )->add_product( \wc_get_product( $p[1] ) );
+		$this->assertNotContains( 'stop ' . self::Y, $this->cancel( $a ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_切換方案_商品移到新訂閱後網站跟著新訂閱( string $storage ): void {
+		$this->storage = $storage;
+		$p             = [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ];
+		$this->group( $p );
+		$this->checkout( [ $p[0], $p[1] ] );
+		$a = (int) current( \wcs_get_subscriptions( [ 'subscriptions_per_page' => 1, 'customer_id' => $this->customer_id ] ) )->get_id();
+		$this->assertSame( [ self::X, self::Y ], $this->sites( $a ) );
+
+		$order = $this->switch_plan( $a, $p[1], $p[2] );
+		$new   = array_diff( array_keys( \wcs_get_subscriptions_for_order( $order, [ 'order_type' => 'parent' ] ) ), [ $a ] );
+		$this->assertCount( 1, $new, '不同週期的商品會移到新訂閱' );
+		$new = (int) reset( $new );
+		$this->assertSame( [ [ $p[0] ], [ $p[2] ] ], [ $this->products( $a ), $this->products( $new ) ] );
+
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->assertStringContainsString( "屬於同一張訂單的其他有效訂閱 #{$new}", $this->notes( $a ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_後台直接換掉商品_有矛盾跡象時保留( string $storage ): void {
+		$this->storage = $storage;
+		foreach ( [ 'both', 'only_a', 'swap' ] as $case ) {
+			$this->opened    = 0;
+			$p               = [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ), $this->create_product( 'week', 'powercloud' ) ];
+			[ , [ $a, $b ] ] = $this->checkout( [ $p[0], $p[1] ] );
+			$this->bind_all_to( $a, $b, [ self::X, self::Y ] );
+			// only_a：B 的商品被刪掉；both：B 換成別的方案；swap：兩筆互換
+			$replacements = [ $a => $p[1], $b => [ 'both' => $p[2], 'only_a' => null, 'swap' => $p[0] ][ $case ] ];
+			foreach ( $replacements as $id => $product_id ) {
+				$subscription = \wcs_get_subscription( $id );
+				$subscription->remove_order_items( 'line_item' );
+				$subscription->save();
+				if ( $product_id ) {
+					\wcs_get_subscription( $id )->add_product( \wc_get_product( $product_id ) );
+				}
+			}
+
+			$this->assertSame( [], $this->cancel( $a ), $case );
+			foreach ( [ self::X, self::Y ] as $site_id ) {
+				$this->assertStringContainsString( "保留網站，未停用：{$site_id}（同一張訂單還有其他有效訂閱 #{$b}，無法判斷網站屬於哪一筆", $this->notes( $a ), $case );
+			}
+			ShopSubscription::remove_linked_site_ids( [ self::X, self::Y ] );
+		}
+	}
+
+	/** @dataProvider storages */
+	public function test_較舊的累積開站紀錄_沒有綁定時每個網站都處理到( string $storage ): void {
+		$this->storage = $storage;
+		$entry         = static fn( ?string $id ): array => [
+			'status' => $id ? 201 : 500,
+			'data'   => $id ? [ 'websiteId' => $id ] : null,
+		];
+		// 單一訂閱兩個商品
+		[ $order, $ids ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'month', 'powercloud' ) ] );
+		$a               = $ids[0] ?? $ids[1];
+		$items           = array_values( $order->get_items() );
+		$this->record( $items[1], [ $entry( self::X ), $entry( self::Y ) ] );
+		$this->bind_all_to( $a, $a, [] );
+		$this->assertSame( [ 'stop ' . self::X, 'stop ' . self::Y ], $this->cancel( $a ) );
+		$this->assertSame( [ 'start ' . self::X, 'start ' . self::Y ], $this->recover( $a ) );
+
+		// 兩筆訂閱、都沒有綁定紀錄：各自只處理自己的
+		$this->opened          = 0;
+		[ $order, [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$items                 = array_values( $order->get_items() );
+		$this->record( $items[1], [ $entry( self::X ), $entry( self::Y ) ] );
+		$this->bind_all_to( $a, $b, [] );
+		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $b ) );
+		$this->assertSame( [ 'start ' . self::Y ], $this->recover( $b ) );
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+
+		// 第二個商品開站失敗：不可把第一個商品的站當成它的
+		$this->recover( $a );
+		$this->record( $items[1], [ $entry( self::X ), $entry( null ) ] );
+		$this->assertSame( [], $this->cancel( $b ) );
 	}
 
 	// ========== M2：執行當下複查狀態 ==========
@@ -636,5 +830,77 @@ class SiteOwnershipDisableTest extends TestCase {
 		$notes = $this->notes( $id );
 		$this->assertStringContainsString( '如需停用請手動處理：' . self::X . '、5001', $notes );
 		$this->assertStringNotContainsString( '手動處理：' . self::Y, $notes );
+	}
+
+	// ========== 改綁、加綁之後的歸屬 ==========
+
+	/** @dataProvider storages */
+	public function test_混合結帳的站改綁到同一張訂單的另一筆後跟著新訂閱( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$this->bind( $a, self::Y );
+		$this->assertSame( [ [ self::X, self::Y ], [] ], [ $this->sites( $a ), $this->sites( $b ) ] );
+
+		$this->assertSame( [ 'stop ' . self::X, 'stop ' . self::Y ], $this->cancel( $a ) );
+		$this->assertSame( [ 'start ' . self::X, 'start ' . self::Y ], $this->recover( $a ) );
+		$this->assertSame( [], $this->cancel( $b ) );
+		$this->assertSame( [], $this->recover( $b ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳的站改綁到別張訂單的訂閱後跟著新訂閱( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$new                 = $this->create_subscription( [] );
+		$this->bind( $new, self::Y );
+
+		$this->assertSame( [], $this->cancel( $b ) );
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $new ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳的訂閱加綁別處的站後照常停用( string $storage ): void {
+		$this->storage       = $storage;
+		[ , [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		$this->bind( $a, 'manual-uuid' );
+		$this->bind( $a, '5001' );
+
+		$this->assertSame( [ 'stop ' . self::X, 'stop manual-uuid', 'stop 5001' ], $this->cancel( $a ) );
+		$this->assertSame( [ 'stop ' . self::Y ], $this->cancel( $b ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_沒有開站完成標記的舊訂單_對不上紀錄的站仍保守保留( string $storage ): void {
+		$this->storage             = $storage;
+		[ $order, [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'powercloud' ), $this->create_product( 'year', 'powercloud' ) ] );
+		foreach ( $order->get_items() as $item ) {
+			$item->delete_meta_data( SiteSync::SITE_SYNC_DONE_META_KEY );
+			$item->save();
+		}
+		$this->bind( $a, 'unknown-uuid' );
+
+		$this->assertSame( [ 'stop ' . self::X ], $this->cancel( $a ) );
+		$this->assertStringContainsString( '保留網站，未停用：unknown-uuid（', $this->notes( $a ) );
+	}
+
+	/** @dataProvider storages */
+	public function test_混合結帳_WPCD_手動分開後各自停用( string $storage ): void {
+		$this->storage             = $storage;
+		[ $order, [ $a, $b ] ] = $this->checkout( [ $this->create_product( 'month', 'wpcd' ), $this->create_product( 'year', 'wpcd' ) ] );
+		$this->wpcd_callback( $order, '5001' );
+		$this->wpcd_callback( $order, '5002' );
+		[ $holder, $other ] = $this->sites( $a ) ? [ $a, $b ] : [ $b, $a ];
+		$this->bind( $other, '5002' );
+
+		$this->assertSame( [ 'stop 5002' ], $this->cancel( $other ) );
+		$this->recover( $other );
+		// 5001 從來沒有明確指定給誰，仍保留
+		$this->assertSame( [], $this->cancel( $holder ) );
+	}
+
+	/** 後台把一個網站綁到訂閱，並從其他訂閱移除 */
+	private function bind( int $id, string $site_id ): void {
+		$this->assertTrue( ShopSubscription::change_linked_site_ids( $id, [ ...$this->sites( $id ), $site_id ] ) );
 	}
 }

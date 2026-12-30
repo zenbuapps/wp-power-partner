@@ -75,6 +75,7 @@ final class DisableSiteScheduler extends Base {
 		foreach ( $sites as $site_id => $host_type ) {
 			SiteDisabler::disable( $subscription, (string) $site_id, $host_type );
 		}
+		self::note_sibling_sites( $subscription, array_map( 'strval', array_keys( $sites ) ) );
 
 		if ( $sites || $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY ) ) {
 			return;
@@ -95,9 +96,9 @@ final class DisableSiteScheduler extends Base {
 	 * @return array<int|string, string> 網站 id => 架構
 	 */
 	public static function get_sites( \WC_Subscription $subscription ): array {
-		$sites        = [];
-		$parent_order = $subscription->get_parent();
-		$items        = $parent_order instanceof \WC_Order ? SiteOwnership::get_line_items( $parent_order ) : [];
+		$sites           = [];
+		$parent_order    = $subscription->get_parent();
+		$items           = $parent_order instanceof \WC_Order ? SiteOwnership::get_line_items( $parent_order ) : [];
 		$linked_site_ids = array_filter( ShopSubscription::get_linked_site_ids( $subscription->get_id() ) );
 
 		if ( $linked_site_ids ) {
@@ -139,6 +140,42 @@ final class DisableSiteScheduler extends Base {
 	}
 
 	/**
+	 * 網站綁在同一張訂單已結束的訂閱、那一筆不會再處理，而且可能屬於這筆訂閱時，在備註列出來
+	 *
+	 * 例如 WPCD 兩個站都綁在 A：A 先取消時因為無法判斷而保留，之後這筆也取消，兩筆都不會再停用它們。
+	 *
+	 * @param \WC_Subscription   $subscription 訂閱
+	 * @param array<int, string> $handled_ids  已經處理過的網站 id
+	 * @return void
+	 */
+	private static function note_sibling_sites( \WC_Subscription $subscription, array $handled_ids ): void {
+		$parent_order = $subscription->get_parent();
+		if ( ! $parent_order instanceof \WC_Order ) {
+			return;
+		}
+
+		$sibling_ids = LiveBinding::find_sibling_ids( $subscription ) ?? [];
+		foreach ( array_diff( $sibling_ids, LiveBinding::filter_live( $sibling_ids ) ) as $sibling_id ) {
+			// 那一筆的停用排程還沒執行，會自己處理
+			if ( \as_has_scheduled_action( self::$hook, [ [ 'subscription_id' => $sibling_id ] ] ) ) {
+				continue;
+			}
+			$sibling  = \wcs_get_subscription( $sibling_id );
+			$site_ids = array_filter(
+				array_diff( array_map( static fn( $id ): string => (string) $id, ShopSubscription::get_linked_site_ids( $sibling_id ) ), $handled_ids ),
+				// 有停用紀錄的，那一筆已經停用或還在重試（issue #62）
+				static fn( string $id ): bool => '' !== $id
+					&& ! ( $sibling instanceof \WC_Subscription && SiteDisabler::get_state( $sibling, $id ) )
+					&& in_array( SiteOwnership::get_site_owner_id( $parent_order, $id, [ $subscription->get_id(), ...$sibling_ids ] ), [ null, $subscription->get_id() ], true )
+					&& null === SiteOwnership::get_keep_reason( $subscription, $id )
+			);
+			if ( $site_ids ) {
+				$subscription->add_order_note( '此訂閱沒有停用以下網站：' . implode( '、', $site_ids ) . "（綁在同一張訂單已結束的訂閱 #{$sibling_id}，無法判斷屬於哪一筆）。請查看 #{$sibling_id} 的備註，當時若是保留、沒有停用，請手動處理" );
+			}
+		}
+	}
+
+	/**
 	 * 曾經解除綁定、現在沒有綁在任何訂閱的網站不會自動停用，在備註列出 id 供手動處理
 	 *
 	 * @param \WC_Subscription $subscription 訂閱
@@ -146,8 +183,8 @@ final class DisableSiteScheduler extends Base {
 	 */
 	private static function note_unlinked_sites( \WC_Subscription $subscription ): void {
 		$parent_order = $subscription->get_parent();
-		$is_cleared = (bool) $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY );
-		$site_ids   = ShopSubscription::get_unlinked_site_ids( $subscription );
+		$is_cleared   = (bool) $subscription->get_meta( ShopSubscription::LINKED_SITES_CLEARED_META_KEY );
+		$site_ids     = ShopSubscription::get_unlinked_site_ids( $subscription );
 		if ( $is_cleared && $parent_order instanceof \WC_Order ) {
 			// 解除綁定時還沒有逐站紀錄的訂閱，從原始開站紀錄補上
 			$site_ids = [ ...$site_ids, ...array_map( [ SiteOwnership::class, 'get_recorded_site_id' ], SiteOwnership::get_line_items( $parent_order ) ) ];
