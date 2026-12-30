@@ -9,6 +9,7 @@ use J7\PowerPartner\Domains\Cloud\Services\CloudClient as CloudApi;
 use J7\WpUtils\Classes\General;
 use J7\PowerPartner\Api\Connect;
 use J7\PowerPartner\Domains\LC\Services\ExpireHandler;
+use J7\PowerPartner\Domains\LC\Services\SubscriptionLicenseCodes;
 use J7\PowerPartner\Plugin;
 use J7\Powerhouse\Domains\Subscription\Shared\Enums\Action;
 
@@ -67,10 +68,10 @@ final class LifeCycle {
 	 * @return void
 	 */
 	public function subscription_success( \WC_Subscription $subscription, array $args ): void {
-		$lc_ids = \get_post_meta($subscription->get_id(), 'lc_id', false);
+		$lc_ids = SubscriptionLicenseCodes::get_ids( $subscription );
 
 		// 如果訂閱身上沒有授權碼 就不處理
-		if ( ! $lc_ids || ! is_array($lc_ids) ) {
+		if ( ! $lc_ids ) {
 			return;
 		}
 

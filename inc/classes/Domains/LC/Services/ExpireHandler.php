@@ -25,7 +25,7 @@ final class ExpireHandler extends Base {
 	/** @var string 排程的 hook */
 	protected static string $hook = 'power_partner/3.1.0/lc/expire';
 
-	/** @var array<int|string> 授權碼 ids */
+	/** @var array<int, string> 這次可以停用的授權碼 ids */
 	private array $lc_ids = [];
 
 	/**
@@ -47,12 +47,8 @@ final class ExpireHandler extends Base {
 	 * @return array{lc_ids: array<int|string>, subscription_id: int}
 	 * */
 	protected function get_args(): array {
-		$subscription    = $this->item;
-		$subscription_id = $subscription->get_id();
-		$lc_ids          = \get_post_meta($subscription_id, 'lc_id', false);
-		/** @var array<int|string> $filtered_lc_ids */
-		$filtered_lc_ids = is_array($lc_ids) ? $lc_ids : [];
-		$this->lc_ids    = $filtered_lc_ids;
+		$subscription_id = $this->item->get_id();
+		$this->lc_ids    = SubscriptionLicenseCodes::get_expirable_ids( $this->item );
 
 		return [
 			'lc_ids'          => $this->lc_ids,
@@ -67,11 +63,17 @@ final class ExpireHandler extends Base {
 	 * @return void
 	 */
 	public static function action_callback( $args ): void {
-		$lc_ids          = $args['lc_ids'];
 		$subscription_id = $args['subscription_id'];
 
 		$subscription = \wcs_get_subscription($subscription_id);
 		if ( ! $subscription ) {
+			return;
+		}
+
+		// 排程到執行之間可能已改綁到別的訂閱，只停用仍綁定的
+		$lc_ids = SubscriptionLicenseCodes::only_bound( $subscription, $args['lc_ids'] );
+		if ( ! $lc_ids ) {
+			self::add_skipped_note( $subscription );
 			return;
 		}
 
@@ -95,6 +97,58 @@ final class ExpireHandler extends Base {
 		$data = General::json_parse($body, []);
 
 		$subscription->add_order_note("站長路可《過期》授權碼 成功: \n" . WP::array_to_html( is_array($data) ? $data : [] ));
+	}
+
+	/**
+	 * 沒有授權碼可停用、因此沒有送出請求時，在訂單備註如實說明
+	 *
+	 * @param \WC_Subscription $subscription 訂閱
+	 * @return void
+	 */
+	private static function add_skipped_note( \WC_Subscription $subscription ): void {
+		$bound_ids = SubscriptionLicenseCodes::get_ids( $subscription );
+		$subscription->add_order_note(
+			$bound_ids
+				? '未送出《過期》授權碼請求：這次沒有可停用的授權碼，此訂閱目前綁定的授權碼 #' . implode( ', #', $bound_ids ) . ' 狀態維持不變'
+				: '未送出《過期》授權碼請求：此訂閱沒有綁定授權碼'
+		);
+	}
+
+	/**
+	 * 取消這筆訂閱所有等待中的停用排程
+	 *
+	 * 以訂閱 id 比對，不比對 lc_ids：排程後綁定可能變動、舊版在 HPOS 下排的是空清單，
+	 * 用完整參數比對會找不到，訂閱恢復後授權碼仍會被停用。
+	 *
+	 * @param string $group 排程的群組
+	 * @return int|null 第一個被取消的排程 action_id
+	 */
+	public function unschedule( $group = '' ): int|null {
+		$subscription_id = $this->item->get_id();
+		$actions         = \as_get_scheduled_actions(
+			[
+				'hook'     => self::$hook,
+				'group'    => $group,
+				'status'   => \ActionScheduler_Store::STATUS_PENDING,
+				'per_page' => -1,
+				'orderby'  => 'date',
+				'order'    => 'ASC',
+				'search'   => "\"subscription_id\":{$subscription_id}}",
+			]
+		);
+
+		$first_action_id = null;
+		foreach ( $actions as $action_id => $action ) {
+			$args = $action->get_args()[0] ?? null;
+			if ( ! is_array( $args ) || (int) ( $args['subscription_id'] ?? 0 ) !== $subscription_id ) {
+				continue;
+			}
+			\ActionScheduler_Store::instance()->delete_action( (int) $action_id );
+			$this->after_unschedule( (int) $action_id, $group );
+			$first_action_id ??= (int) $action_id;
+		}
+
+		return $first_action_id;
 	}
 
 	/**
