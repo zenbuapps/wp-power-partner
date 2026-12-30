@@ -1,3 +1,6 @@
 export * from './domainChange'
 export * from './DomainChangeStatus'
 export * from './useDomainChanges'
+export * from './domainCheck'
+export * from './DomainCheckAlert'
+export * from './useDomainCheck'

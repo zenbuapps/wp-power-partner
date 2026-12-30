@@ -44,9 +44,13 @@ import {
 	useTable,
 } from '@/components/SiteListTable'
 import {
+	DOMAIN_CHECK_TIMEOUT_MS,
 	DomainChangeStatus,
+	DomainCheckAlert,
+	TDomainCheckResponse,
 	toDomainChange,
 	useDomainChanges,
+	useDomainCheck,
 } from '@/components/DomainChange'
 import ContentCard from '@/components/ContentCard'
 import { globalLoadingAtom, identityAtom } from '@/pages/AdminApp/Atom/atom'
@@ -183,6 +187,7 @@ const PowercloudContent = () => {
 	const [isChangeDomainModalOpen, setIsChangeDomainModalOpen] = useState(false)
 	const [selectedWebsite, setSelectedWebsite] = useState<IWebsite | null>(null)
 	const [form] = Form.useForm()
+	const domainCheck = useDomainCheck()
 
 	const {
 		data,
@@ -292,27 +297,53 @@ const PowercloudContent = () => {
 		setSelectedWebsite(website)
 		setIsChangeDomainModalOpen(true)
 		form.setFieldsValue({ newDomain: '' })
+		domainCheck.reset()
 	}
 
-	const handleChangeDomain = () => {
-		form.validateFields().then((values) => {
-			if (selectedWebsite) {
-				setIsChangeDomainModalOpen(false)
-				domainChanges.submit(
-					toChangeTarget(selectedWebsite),
-					values.newDomain,
-					async () => {
-						const response = await powerCloudInstance.patch<{
-							requestId?: string
-						}>(`/wordpress/${selectedWebsite.id}/domain`, {
-							domain: values.newDomain,
-						})
-						return response.data?.requestId
-					}
-				)
-				form.resetFields()
-			}
+	const closeChangeDomainModal = () => {
+		setIsChangeDomainModalOpen(false)
+		form.resetFields()
+		domainCheck.reset()
+	}
+
+	const submitChangeDomain = (website: IWebsite, newDomain: string) => {
+		closeChangeDomainModal()
+		domainChanges.submit(toChangeTarget(website), newDomain, async () => {
+			const response = await powerCloudInstance.patch<{
+				requestId?: string
+			}>(`/wordpress/${website.id}/domain`, {
+				domain: newDomain,
+			})
+			return response.data?.requestId
 		})
+	}
+
+	/** 先檢查網域指向；已指對就直接送出，否則顯示結果 */
+	const handleCheckDomain = async () => {
+		const values = await form.validateFields().catch(() => null)
+		if (!values || !selectedWebsite) return
+		const website = selectedWebsite
+		const newDomain: string = values.newDomain
+
+		const isReady = await domainCheck.run(website.ipAddress, () =>
+			powerCloudInstance.get<TDomainCheckResponse>('/dns/check', {
+				params: { domain: newDomain, websiteId: website.id },
+				timeout: DOMAIN_CHECK_TIMEOUT_MS,
+			})
+		)
+		if (isReady) submitChangeDomain(website, newDomain)
+	}
+
+	/** 看過檢查結果後仍要送出，不擋住 */
+	const handleChangeDomain = async () => {
+		if (!domainCheck.result) {
+			handleCheckDomain()
+			return
+		}
+		const values = await form.validateFields().catch(() => null)
+		if (values && selectedWebsite) {
+			submitChangeDomain(selectedWebsite, values.newDomain)
+		}
 	}
 
 	const handleFilterChange = (next: WebsiteFilters) => {
@@ -635,19 +666,17 @@ const PowercloudContent = () => {
 			<Modal
 				title="變更域名 (Domain Name)"
 				open={isChangeDomainModalOpen}
-				onCancel={() => {
-					setIsChangeDomainModalOpen(false)
-					form.resetFields()
-				}}
+				onCancel={closeChangeDomainModal}
 				onOk={handleChangeDomain}
-				okText="確認變更域名"
+				okText={domainCheck.result ? '仍要變更' : '確認變更域名'}
 				cancelText="取消"
-				okButtonProps={{ danger: true }}
+				// 不用 confirmLoading：檢查時會連「取消」一起擋住
+				okButtonProps={{ danger: true, loading: domainCheck.isChecking }}
 			>
 				<Form form={form} layout="vertical" className="mt-8">
 					<Alert
 						message="提醒："
-						description="請先將網域 DNS 設定中的 A 紀錄 (A Record) 指向正確的 IP，再變更網域"
+						description={`請先將網域 DNS 設定中的 A 紀錄 (A Record) 指向 ${selectedWebsite?.ipAddress || '正確的 IP'}，再變更網域`}
 						type="info"
 						showIcon
 						className="mb-4"
@@ -655,7 +684,9 @@ const PowercloudContent = () => {
 					<div className="mb-6">
 						<p className="mt-0 mb-2 text-sm font-medium">當前域名</p>
 						<div className="px-3 py-2 bg-gray-100 rounded-md border border-gray-300">
-							<Text copyable>{selectedWebsite?.domain}</Text>
+							<Text copyable>
+								{selectedWebsite ? getDomain(selectedWebsite) : ''}
+							</Text>
 						</div>
 					</div>
 					<Form.Item
@@ -674,8 +705,17 @@ const PowercloudContent = () => {
 							},
 						]}
 					>
-						<Input placeholder="example.com" />
+						<Input
+							placeholder="example.com"
+							disabled={domainCheck.isChecking}
+							onChange={domainCheck.reset}
+						/>
 					</Form.Item>
+					<DomainCheckAlert
+						result={domainCheck.result}
+						isChecking={domainCheck.isChecking}
+						onRecheck={handleCheckDomain}
+					/>
 				</Form>
 			</Modal>
 		</div>

@@ -30,6 +30,12 @@ final class CustomerSiteApi {
 	/** @var int RFC 1035 網域長度上限 */
 	const DOMAIN_MAX_LENGTH = 253;
 
+	/** @var int 每位使用者在 DOMAIN_CHECK_WINDOW 內可以檢查網域的次數 */
+	const DOMAIN_CHECK_LIMIT = 10;
+
+	/** @var int 檢查網域的計數區間（秒） */
+	const DOMAIN_CHECK_WINDOW = 600;
+
 	/** Constructor */
 	public function __construct() {
 		\add_action( 'rest_api_init', [ $this, 'register_routes' ] );
@@ -46,6 +52,7 @@ final class CustomerSiteApi {
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/start', 'POST', [ $this, 'post_start_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/stop', 'POST', [ $this, 'post_stop_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/domain', 'POST', [ $this, 'post_domain_callback' ] ],
+			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/domain-check', 'POST', [ $this, 'post_domain_check_callback' ] ],
 			[ self::ROUTE_PREFIX . '/' . self::SITE_ID_PATTERN . '/domain-failure/dismiss', 'POST', [ $this, 'post_dismiss_domain_failure_callback' ] ],
 		];
 
@@ -113,8 +120,8 @@ final class CustomerSiteApi {
 	 * @return \WP_REST_Response
 	 */
 	public function post_domain_callback( \WP_REST_Request $request ): \WP_REST_Response {
-		$domain = $request->get_param( 'domain' );
-		if ( ! is_string( $domain ) || strlen( $domain ) > self::DOMAIN_MAX_LENGTH || 1 !== preg_match( self::DOMAIN_PATTERN, $domain ) ) {
+		$domain = self::valid_domain( $request );
+		if ( null === $domain ) {
 			return self::error( 'invalid_domain', '請輸入不含 http(s):// 的合格的網址', 400 );
 		}
 
@@ -122,6 +129,42 @@ final class CustomerSiteApi {
 		\ignore_user_abort( true );
 
 		return $this->patch_owned_site( $request, 'domain', [ 'domain' => $domain ] );
+	}
+
+	/**
+	 * 變更網域前檢查網域目前指到哪裡（issue #63）
+	 *
+	 * 只能用來替自己的站台檢查，並限制次數，避免變成任何人都能用的 DNS 查詢工具。
+	 *
+	 * @param \WP_REST_Request $request 請求
+	 * @return \WP_REST_Response
+	 */
+	public function post_domain_check_callback( \WP_REST_Request $request ): \WP_REST_Response {
+		$domain = self::valid_domain( $request );
+		if ( null === $domain ) {
+			return self::error( 'invalid_domain', '請輸入不含 http(s):// 的合格的網址', 400 );
+		}
+
+		// 確認歸屬要抓整份站台清單，所以先計次
+		if ( ! self::consume_domain_check() ) {
+			return self::error( 'pp_too_many_checks', '檢查次數過多，請 10 分鐘後再試', 429 );
+		}
+
+		$owned = $this->owned_sites();
+		if ( $owned instanceof \WP_REST_Response ) {
+			return $owned;
+		}
+
+		$site_id = (string) $request->get_param( 'id' );
+		if ( ! isset( $owned[ $site_id ] ) ) {
+			return self::error( 'not_owner', '你沒有權限操作這個網站', 403 );
+		}
+
+		$result = FetchPowerCloud::check_domain( (string) \get_current_user_id(), $site_id, $domain );
+		if ( null === $result ) {
+			return self::error( 'pp_upstream_unavailable', '目前無法檢查網域', 502 );
+		}
+		return new \WP_REST_Response( $result, 200 );
 	}
 
 	/**
@@ -170,6 +213,39 @@ final class CustomerSiteApi {
 		}
 
 		return self::error( 'pp_upstream_error', '' !== $result['message'] ? $result['message'] : '操作失敗，請稍後再試', 502 );
+	}
+
+	/**
+	 * 取出請求中的網域，格式不合法時為 null
+	 *
+	 * @param \WP_REST_Request $request 請求
+	 * @return string|null
+	 */
+	private static function valid_domain( \WP_REST_Request $request ): ?string {
+		$domain = $request->get_param( 'domain' );
+		$valid  = is_string( $domain ) && strlen( $domain ) <= self::DOMAIN_MAX_LENGTH && 1 === preg_match( self::DOMAIN_PATTERN, $domain );
+		return $valid ? $domain : null;
+	}
+
+	/**
+	 * 記錄一次網域檢查；當前使用者已達上限時回傳 false
+	 *
+	 * @return bool
+	 */
+	private static function consume_domain_check(): bool {
+		$key    = 'pp_domain_check_' . \get_current_user_id();
+		$now    = time();
+		$stored = \get_transient( $key );
+		$checks = array_filter(
+			is_array( $stored ) ? $stored : [],
+			static fn( mixed $at ): bool => is_int( $at ) && $at > $now - self::DOMAIN_CHECK_WINDOW
+		);
+		if ( count( $checks ) >= self::DOMAIN_CHECK_LIMIT ) {
+			return false;
+		}
+
+		\set_transient( $key, [ ...array_values( $checks ), $now ], self::DOMAIN_CHECK_WINDOW );
+		return true;
 	}
 
 	/**
