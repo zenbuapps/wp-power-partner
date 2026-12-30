@@ -86,7 +86,8 @@ const LicenseCodesComponent = ({
 
 	const subscription_ids =
 		tableProps?.dataSource?.map((record) => record.subscription_id) || []
-	const nextPayments = useSubscriptionsNextPayment({ subscription_ids })
+	const { nextPayments, status: nextPaymentsStatus } =
+		useSubscriptionsNextPayment({ subscription_ids })
 
 	const columns: TableProps<DataType>['columns'] = useMemo(() => {
 		const adminColumns: TableProps<DataType>['columns'] = isAdmin
@@ -142,6 +143,7 @@ const LicenseCodesComponent = ({
 					<ExpireDate
 						record={record}
 						nextPayments={nextPayments}
+						nextPaymentsStatus={nextPaymentsStatus}
 						containerRef={containerRef}
 					/>
 				),
@@ -190,7 +192,7 @@ const LicenseCodesComponent = ({
 			},
 			...adminColumns,
 		]
-	}, [isAdmin, nextPayments, containerRef])
+	}, [isAdmin, nextPayments, nextPaymentsStatus, containerRef])
 
 	return (
 		<div ref={containerRef}>
