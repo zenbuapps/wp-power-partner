@@ -18,10 +18,9 @@ export const getResource = async ({
 }) => {
   const dataProviderUrlParams = getDataProviderUrlParams(dataProvider)
   const getResult = await axios.get(
-    `${apiUrl}/${dataProviderUrlParams}/${resource}/${pathParams.join(
-      '/',
-    )}?${new URLSearchParams(args).toString()}`,
-    config,
+    `${apiUrl}/${dataProviderUrlParams}/${resource}/${pathParams.join('/')}`,
+    // query 一律交給 axios 的 params：?rest_route= 格式的網址本身已有 ?，自行拼接會變成路由的一部分
+    { ...config, params: { ...args, ...config?.params } },
   )
 
   return getResult
@@ -42,10 +41,9 @@ export const getResources = async ({
 }) => {
   const dataProviderUrlParams = getDataProviderUrlParams(dataProvider)
   const getResult = await axios.get(
-    `${apiUrl}/${dataProviderUrlParams}/${resource}/${pathParams.join(
-      '/',
-    )}?${new URLSearchParams(args).toString()}`,
-    config,
+    `${apiUrl}/${dataProviderUrlParams}/${resource}/${pathParams.join('/')}`,
+    // query 一律交給 axios 的 params：?rest_route= 格式的網址本身已有 ?，自行拼接會變成路由的一部分
+    { ...config, params: { ...args, ...config?.params } },
   )
 
   return getResult

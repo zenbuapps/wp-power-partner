@@ -21,8 +21,9 @@ use J7\PowerPartner\Plugin;
  * 規則：
  * - 路由逐條宣告（不用 catch-all regex），只轉送前端實際用到的端點
  * - audience：admin = manage_options（AdminApp）；customer = 其他已登入者（前台 UserApp）
- * - 身分參數一律由 PHP 覆寫，不信任瀏覽器：partner 身分 → 本站 partner_id；customer → 自己的 user id
+ * - 身分參數一律由 PHP 覆寫（GET 並排在 query 最前面），不信任瀏覽器：partner 身分 → 本站 partner_id；customer → 自己的 user id
  * - customer 改網域 / 切 SSL / 釋出授權碼前，先向 CloudServer 確認對象屬於自己（CUSTOMER_OWNERSHIP_ROUTES）
+ * - 只轉送端點自己的參數：WordPress REST 框架參數由本站處理，不送往上游（FRAMEWORK_PARAMS）
  * - 上游 status 與 JSON body 原樣回傳，前端拿到的 res.data 與直連時相同
  */
 final class ProxyApi {
@@ -87,6 +88,13 @@ final class ProxyApi {
 	 */
 	const REAL_PASSWORD_ROUTES = [ 'identity' ];
 
+	/**
+	 * @var array<int, string> 由本站 WordPress 解讀的 REST 框架參數，不屬於 CloudServer 端點的參數
+	 *
+	 * 純文字永久連結的站以 `?rest_route=` 指向本站路由；一起送往上游會蓋掉 CloudServer 的路由（issue #58）
+	 */
+	const FRAMEWORK_PARAMS = [ 'rest_route', '_method', '_envelope', '_jsonp', '_wpnonce' ];
+
 	/** Constructor */
 	public function __construct() {
 		\add_action( 'rest_api_init', [ $this, 'register_routes' ] );
@@ -136,10 +144,10 @@ final class ProxyApi {
 		}
 
 		$params = Arr::assoc( 'GET' === $method ? $request->get_query_params() : ( $request->get_json_params() ?: $request->get_body_params() ) );
+		$params = array_diff_key( $params, array_flip( self::FRAMEWORK_PARAMS ) );
 
-		if ( '' !== $identity_param ) {
-			$params[ $identity_param ] = $partner_id;
-		}
+		// 由本站決定的身分參數
+		$forced = '' !== $identity_param ? [ $identity_param => $partner_id ] : [];
 
 		$is_customer = ! \current_user_can( 'manage_options' );
 		$upstream    = $path;
@@ -148,8 +156,12 @@ final class ProxyApi {
 		}
 
 		if ( $is_customer && in_array( $path, self::CUSTOMER_SCOPED_ROUTES, true ) ) {
-			$params['customer_id'] = (string) \get_current_user_id();
+			$forced['customer_id'] = (string) \get_current_user_id();
 		}
+
+		// GET：身分參數固定排在 query 最前面，上游一定讀得到；同名參數以 $forced 為準，不會有第二個。
+		// POST：維持原本的欄位順序（上游的操作紀錄會照順序列出）
+		$params = 'GET' === $method ? $forced + $params : array_replace( $params, $forced );
 
 		$ownership = $is_customer ? ( self::CUSTOMER_OWNERSHIP_ROUTES[ $path ] ?? null ) : null;
 		if ( null !== $ownership ) {
